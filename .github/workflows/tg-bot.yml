@@ -29,7 +29,7 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install yt-dlp, ffmpeg, Playwright Chromium and dependencies
+      - name: Install yt-dlp, ffmpeg, Playwright and Telegram Local API (2GB Limit)
         run: |
           which ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
           sudo curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
@@ -39,6 +39,12 @@ jobs:
           npm install --no-save playwright
           npx playwright install chromium --with-deps
 
+          # تثبيت سيرفر تليكرام المحلي لرفع حد الملفات إلى 2000MB (2GB)
+          if [ -n "${{ secrets.TG_API_ID }}" ] && [ -n "${{ secrets.TG_API_HASH }}" ]; then
+            sudo apt-get update && sudo apt-get install -y docker.io || true
+            docker pull aiogram/telegram-bot-api:latest || true
+          fi
+
       - name: Run Telegram Bot (24/7 Permanent)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
@@ -46,9 +52,24 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
           TT_COOKIES: ${{ secrets.TT_COOKIES }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p data
+          mkdir -p data /tmp/tg-api-data
+
+          # تشغيل السيرفر المحلي على البورت 8081 إذا توفرت مفاتيح API
+          if [ -n "$TG_API_ID" ] && [ -n "$TG_API_HASH" ]; then
+            docker run -d --name tg-local-api --restart always \
+              -p 127.0.0.1:8081:8081 \
+              -v /tmp/tg-api-data:/var/lib/telegram-bot-api \
+              -e TELEGRAM_API_ID="$TG_API_ID" \
+              -e TELEGRAM_API_HASH="$TG_API_HASH" \
+              -e TELEGRAM_LOCAL=1 \
+              aiogram/telegram-bot-api:latest || true
+            sleep 5
+          fi
+
           if [ -n "$YT_COOKIES" ]; then
             printf "%s\n" "$YT_COOKIES" > /tmp/cookies.txt
           fi
