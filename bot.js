@@ -10,8 +10,26 @@ const { Readable } = require('stream');
 process.on('uncaughtException', (err) => console.error('[UNCAUGHT]', err.message));
 process.on('unhandledRejection', (err) => console.error('[UNHANDLED]', err?.message || err));
 
+// ============================================================
+// 👑 قائمة الأونرات الإضافيين (التعديل من هذا الملف فقط - لا يوجد أي أمر بالبوت)
+// مثال: const EXTRA_OWNERS = ['123456789', '987654321'];
+// ============================================================
+const EXTRA_OWNERS = [
+  // أضف آيديات الأونرات الإضافيين هنا بين علامتي تنصيص ومفصولة بفاصلة
+];
+
 const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
-const OWNER_ID = (process.env.OWNER_ID || '').trim();
+const ENV_OWNERS = (process.env.OWNER_ID || '')
+  .split(/[,;\s]+/)
+  .map((id) => id.trim())
+  .filter(Boolean);
+
+const OWNER_IDS = Array.from(
+  new Set([
+    ...ENV_OWNERS,
+    ...EXTRA_OWNERS.map((id) => String(id).trim()).filter(Boolean)
+  ])
+);
 
 if (!BOT_TOKEN) {
   console.error('Missing BOT_TOKEN secret!');
@@ -51,7 +69,11 @@ let searchCache = readJson(CACHE_FILE, { results: [], page: 0, query: '', mode: 
 let subscriptions = readJson(SUBS_FILE, []);
 let userInterests = readJson(INTERESTS_FILE, { channels: [], history: [] });
 let jobsStore = readJson(JOBS_FILE, {});
-let userState = readJson(STATE_FILE, { chatMode: false, reelsPlatform: 'yt', seenReels: [] });
+let userState = readJson(STATE_FILE, {
+  chatMode: false,
+  reelsPlatform: 'yt',
+  seenReels: []
+});
 
 let reelsQueue = { yt: [], tt: [] };
 
@@ -80,6 +102,68 @@ function recordInterest(title, channel = '') {
 
 const HAS_YT_COOKIES = fs.existsSync('/tmp/cookies.txt');
 const HAS_TT_COOKIES = fs.existsSync('/tmp/tt_cookies.txt');
+
+const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+// تحويل ملف الكوكيز بصيغة Netscape إلى صيغة متصفح Chromium (Playwright)
+function parseNetscapeCookiesForBrowser(filePath) {
+  if (!fs.existsSync(filePath)) return [];
+  const lines = fs.readFileSync(filePath, 'utf8').split('\n');
+  const cookies = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const parts = trimmed.split('\t');
+    if (parts.length < 7) continue;
+    const domain = parts[0].trim();
+    const cookiePath = parts[2].trim() || '/';
+    const secure = parts[3].trim().toUpperCase() === 'TRUE';
+    const expNum = Number(parts[4].trim());
+    const name = parts[5].trim();
+    const value = parts[6].trim();
+    if (!domain || !name) continue;
+    cookies.push({
+      name,
+      value,
+      domain,
+      path: cookiePath,
+      secure,
+      httpOnly: false,
+      ...(expNum > 0 ? { expires: expNum } : {})
+    });
+  }
+  return cookies;
+}
+
+function buildCookieHeader(filePath, domainFilter) {
+  if (!fs.existsSync(filePath)) return '';
+  const lines = fs.readFileSync(filePath, 'utf8').split('\n');
+  const pairs = [];
+  for (const line of lines) {
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.split('\t');
+    if (parts.length >= 7 && parts[0].includes(domainFilter)) {
+      pairs.push(`${parts[5].trim()}=${parts[6].trim()}`);
+    }
+  }
+  return pairs.join('; ');
+}
+
+let sharedBrowser = null;
+async function getPlaywrightBrowser() {
+  if (sharedBrowser && sharedBrowser.isConnected()) return sharedBrowser;
+  const { chromium } = require('playwright');
+  sharedBrowser = await chromium.launch({
+    headless: true,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-blink-features=AutomationControlled'
+    ]
+  });
+  return sharedBrowser;
+}
 
 const BASE_YTDLP_ARGS = [
   '--no-warnings',
@@ -115,7 +199,6 @@ function runYtDlp(args, { cookieType = 'yt', extraArgs = [], timeoutMs = 1000 * 
   return execCmd('yt-dlp', [...BASE_YTDLP_ARGS, ...cookieArgs, ...extraArgs, ...args], timeoutMs);
 }
 
-// محرك جمناي مع دعم نموذج Pro للفهم العميق ونموذج Flash للسرعة
 async function askGemini(prompt, { model = 'gemini-2.5-flash', jsonMode = false, timeoutMs = 20000 } = {}) {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return null;
@@ -378,7 +461,7 @@ function mapVideoItem(v) {
   };
 }
 
-async function fetchYouTubeEntries(ytTarget, limit = 15) {
+async function fetchYouTubeEntries(ytTarget, limit = 15, extraPlaylistArgs = []) {
   const parseLines = (raw) => {
     const seen = new Set();
     return raw
@@ -395,23 +478,26 @@ async function fetchYouTubeEntries(ytTarget, limit = 15) {
       .map(mapVideoItem);
   };
 
-  try {
-    const raw = await runYtDlp([
-      ytTarget,
-      '--dump-json',
-      '--skip-download',
-      '--ignore-errors',
-      '--extractor-args', 'youtube:player_skip=webpage,configs,js;skip=hls,dash'
-    ], { cookieType: 'yt', timeoutMs: 25000 });
-    const items = parseLines(raw);
-    if (items.length > 0) return items;
-  } catch (_) {}
+  if (extraPlaylistArgs.length === 0) {
+    try {
+      const raw = await runYtDlp([
+        ytTarget,
+        '--dump-json',
+        '--skip-download',
+        '--ignore-errors',
+        '--extractor-args', 'youtube:player_skip=webpage,configs,js;skip=hls,dash'
+      ], { cookieType: 'yt', timeoutMs: 25000 });
+      const items = parseLines(raw);
+      if (items.length > 0) return items;
+    } catch (_) {}
+  }
 
   const rawFlat = await runYtDlp([
     ytTarget,
     '--dump-json',
     '--flat-playlist',
-    '--ignore-errors'
+    '--ignore-errors',
+    ...extraPlaylistArgs
   ], { cookieType: 'yt', timeoutMs: 25000 });
   return parseLines(rawFlat);
 }
@@ -501,7 +587,7 @@ async function subscribeRealYouTubeAccount(channelId) {
         'Authorization': `SAPISIDHASH ${ts}_${hash}`,
         'Origin': origin,
         'X-Origin': origin,
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        'User-Agent': CHROME_UA
       },
       body: JSON.stringify({
         context: {
@@ -599,60 +685,336 @@ async function buildYouTubeRecommendations() {
   return collected.slice(0, 15);
 }
 
-async function refillReelsQueue(platform) {
-  const seenSet = new Set(userState.seenReels || []);
-  const seed = userInterests.history[0] || userInterests.channels[0] || 'مقاطع قصيرة العراق والعرب';
+// =========================================================================
+// 1. سحب يوتيوب Shorts الحقيقي بالتسلسل (بدون بحث نهائياً + يقبل الطول والعرض)
+// =========================================================================
+async function fetchYouTubeRealShortsSequence(seenSet) {
+  const results = [];
+  const added = new Set();
 
-  if (platform === 'yt') {
-    const queries = [
-      `ytsearch15:${seed} #shorts`,
-      'ytsearch15:trending shorts العراق والعرب #shorts'
-    ];
-    for (const q of queries) {
-      try {
-        const items = await fetchYouTubeEntries(q, 15);
-        for (const it of items) {
-          if (!seenSet.has(it.id) && (!it.duration || it.duration <= 75)) {
-            reelsQueue.yt.push(it);
-            seenSet.add(it.id);
-          }
-        }
-      } catch (_) {}
-      if (reelsQueue.yt.length >= 6) break;
+  const pushShort = (id, title = 'YouTube Short', uploader = 'YouTube Shorts', channelId = '') => {
+    if (!id || id.length !== 11 || seenSet.has(id) || added.has(id)) return;
+    added.add(id);
+    results.push({
+      id,
+      url: `https://www.youtube.com/shorts/${id}`,
+      title,
+      uploader,
+      channelId,
+      duration: 0
+    });
+  };
+
+  // أ) سحب التسلسل الرسمي مباشرة من https://www.youtube.com/shorts مع Referer وكوكيز الحساب
+  try {
+    const cookieHeader = HAS_YT_COOKIES ? buildCookieHeader('/tmp/cookies.txt', 'youtube.com') : '';
+    const res = await fetch('https://www.youtube.com/shorts', {
+      headers: {
+        'User-Agent': CHROME_UA,
+        'Referer': 'https://www.youtube.com/',
+        'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8',
+        ...(cookieHeader ? { 'Cookie': cookieHeader } : {})
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000)
+    });
+
+    const finalUrl = res.url || '';
+    const firstMatch = finalUrl.match(/\/shorts\/([a-zA-Z0-9_-]{11})/);
+    if (firstMatch) pushShort(firstMatch[1]);
+
+    const html = await res.text();
+    const apiKeyMatch = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/);
+    const seqMatches = [...html.matchAll(/"reelWatchEndpoint":\{"videoId":"([a-zA-Z0-9_-]{11})"[^}]*?"params":"([^"]+)"/g)];
+    for (const m of seqMatches) {
+      pushShort(m[1]);
     }
-  } else {
-    const ttQueries = [
-      `tiktoksearch12:${seed}`,
-      'tiktoksearch12:العراق ترند'
-    ];
-    for (const q of ttQueries) {
-      try {
-        const raw = await runYtDlp([
-          q,
-          '--dump-json',
-          '--flat-playlist',
-          '--impersonate', 'chrome'
-        ], { cookieType: 'tt', timeoutMs: 25000 });
 
-        const lines = raw.trim().split('\n').map((l) => { try { return JSON.parse(l); } catch (_) { return null; } }).filter(Boolean);
-        for (const v of lines) {
-          const vidUrl = v.webpage_url || v.url;
-          const vidId = v.id || vidUrl;
-          if (vidUrl && !seenSet.has(vidId)) {
-            reelsQueue.tt.push({
-              id: vidId,
-              url: vidUrl,
-              title: v.title || v.description || 'مقطع تيك توك',
-              uploader: v.uploader || v.creator || 'TikTok',
-              duration: v.duration || 0
-            });
-            seenSet.add(vidId);
+    // استدعاء واجهة التمرير المتتالي للشورتس (reel_watch_sequence) كما يفعل تطبيق يوتيوب
+    const firstParams = seqMatches[0]?.[2];
+    if (apiKeyMatch && firstParams) {
+      const seqRes = await fetch(`https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence?key=${apiKeyMatch[1]}&prettyPrint=false`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': CHROME_UA,
+          'Referer': finalUrl || 'https://www.youtube.com/shorts',
+          'Origin': 'https://www.youtube.com',
+          ...(cookieHeader ? { 'Cookie': cookieHeader } : {})
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: 'WEB',
+              clientVersion: '2.20261101.00.00',
+              hl: 'ar',
+              gl: 'IQ'
+            }
+          },
+          sequenceParams: firstParams
+        }),
+        signal: AbortSignal.timeout(12000)
+      });
+
+      if (seqRes.ok) {
+        const seqJson = await seqRes.json();
+        const entries = seqJson?.entries || [];
+        for (const ent of entries) {
+          const ep = ent?.command?.reelWatchEndpoint;
+          if (ep?.videoId) {
+            const titleText = ep?.overlay?.reelPlayerOverlayRenderer?.reelPlayerHeaderSupportedRenderers?.reelPlayerHeaderRenderer?.reelTitleText?.runs?.[0]?.text || 'YouTube Short';
+            const channelText = ep?.overlay?.reelPlayerOverlayRenderer?.reelPlayerHeaderSupportedRenderers?.reelPlayerHeaderRenderer?.channelTitleText?.runs?.[0]?.text || 'YouTube Shorts';
+            pushShort(ep.videoId, titleText, channelText);
           }
         }
-      } catch (_) {}
-      if (reelsQueue.tt.length >= 5) break;
+      }
+    }
+  } catch (err) {
+    console.error('[YT_SHORTS_SEQ_ERR]', err.message);
+  }
+
+  // ب) إذا احتجنا المزيد، نفتح /shorts داخل متصفح Chromium حقيقي ونمرر للأسفل (ArrowDown)
+  if (results.length < 5) {
+    let context = null;
+    try {
+      const browser = await getPlaywrightBrowser();
+      context = await browser.newContext({
+        userAgent: CHROME_UA,
+        locale: 'ar-IQ',
+        extraHTTPHeaders: { 'Referer': 'https://www.youtube.com/' }
+      });
+      if (HAS_YT_COOKIES) {
+        const ytCookies = parseNetscapeCookiesForBrowser('/tmp/cookies.txt');
+        if (ytCookies.length) await context.addCookies(ytCookies);
+      }
+
+      const page = await context.newPage();
+      await page.goto('https://www.youtube.com/shorts', { waitUntil: 'domcontentloaded', timeout: 25000 });
+      await page.waitForTimeout(2000);
+
+      for (let step = 0; step < 6; step++) {
+        const curUrl = page.url();
+        const m = curUrl.match(/\/shorts\/([a-zA-Z0-9_-]{11})/);
+        if (m) {
+          const pageTitle = await page.title().catch(() => 'YouTube Short');
+          pushShort(m[1], pageTitle.replace(/\s*-\s*YouTube\s*$/i, '') || 'YouTube Short');
+        }
+        await page.keyboard.press('ArrowDown');
+        await page.waitForTimeout(1100);
+      }
+    } catch (err) {
+      console.error('[YT_SHORTS_BROWSER_ERR]', err.message);
+    } finally {
+      if (context) await context.close().catch(() => {});
     }
   }
+
+  // ج) مصدر إضافي: تبويب /shorts الرسمي للقنوات المشترك بها (بدون بحث)
+  if (results.length < 4 && subscriptions.length > 0) {
+    for (const sub of subscriptions.slice(0, 3)) {
+      try {
+        const chShorts = await fetchYouTubeEntries(
+          `https://www.youtube.com/channel/${sub.channelId}/shorts`,
+          6,
+          ['--playlist-end', '6']
+        );
+        for (const s of chShorts) {
+          pushShort(s.id, s.title, sub.channelName, sub.channelId);
+        }
+      } catch (_) {}
+    }
+  }
+
+  return results;
+}
+
+// =========================================================================
+// 2. سحب تيك توك For You الطبيعي عبر متصفح Chromium حقيقي + كوكيز الحساب + Referer
+// =========================================================================
+async function fetchTikTokForYouFeed(seenSet) {
+  const results = [];
+  const added = new Set();
+
+  const pushTikTok = (id, author, desc, directVideoUrl = '') => {
+    const cleanId = String(id || '').trim();
+    if (!cleanId || seenSet.has(cleanId) || added.has(cleanId)) return;
+    added.add(cleanId);
+    const cleanAuthor = (author || 'tiktok').replace(/^@/, '');
+    results.push({
+      id: cleanId,
+      url: `https://www.tiktok.com/@${cleanAuthor}/video/${cleanId}`,
+      title: (desc || 'مقطع تيك توك').slice(0, 140),
+      uploader: `@${cleanAuthor}`,
+      directVideoUrl,
+      duration: 0
+    });
+  };
+
+  let context = null;
+  try {
+    const browser = await getPlaywrightBrowser();
+    context = await browser.newContext({
+      userAgent: CHROME_UA,
+      viewport: { width: 1280, height: 800 },
+      locale: 'ar-IQ',
+      extraHTTPHeaders: {
+        'Referer': 'https://www.tiktok.com/',
+        'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8'
+      }
+    });
+
+    if (HAS_TT_COOKIES) {
+      const ttCookies = parseNetscapeCookiesForBrowser('/tmp/tt_cookies.txt');
+      if (ttCookies.length > 0) {
+        await context.addCookies(ttCookies);
+      }
+    }
+
+    const page = await context.newPage();
+
+    // اعتراض استجابات الـ API الحقيقية لصفحة For You / Explore
+    page.on('response', async (response) => {
+      try {
+        const rUrl = response.url();
+        if (rUrl.includes('/api/recommend/item_list') || rUrl.includes('/api/explore/item_list') || rUrl.includes('/api/post/item_list')) {
+          const json = await response.json();
+          const list = json?.itemList || [];
+          for (const item of list) {
+            const vidId = item?.id;
+            const author = item?.author?.uniqueId || item?.author?.nickname || 'tiktok';
+            const desc = item?.desc || 'مقطع تيك توك';
+            const playAddr = item?.video?.playAddr || item?.video?.downloadAddr || '';
+            pushTikTok(vidId, author, desc, playAddr);
+          }
+        }
+      } catch (_) {}
+    });
+
+    // فتح صفحة For You مباشرة (وإذا لم يتوفر كوكيز، نفتح صفحة Explore)
+    const targetFeed = HAS_TT_COOKIES ? 'https://www.tiktok.com/foryou' : 'https://www.tiktok.com/explore';
+    await page.goto(targetFeed, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.waitForTimeout(3500);
+
+    // تمرير الصفحة لأسفل لتحميل دفعات فيديوهات جديدة طبيعياً مثل التطبيق
+    for (let i = 0; i < 4; i++) {
+      await page.mouse.wheel(0, 1400);
+      await page.keyboard.press('ArrowDown').catch(() => {});
+      await page.waitForTimeout(1800);
+
+      // استخراج أي روابط فيديوهات ظاهرة بالصفحة كدعم إضافي
+      const domLinks = await page.evaluate(() => {
+        const anchors = Array.from(document.querySelectorAll('a[href*="/video/"]'));
+        return anchors.map((a) => ({
+          href: a.href,
+          text: (a.innerText || a.getAttribute('title') || '').trim()
+        }));
+      }).catch(() => []);
+
+      for (const link of domLinks) {
+        const m = link.href.match(/tiktok\.com\/@([^/]+)\/video\/(\d+)/);
+        if (m) {
+          pushTikTok(m[2], m[1], link.text || 'مقطع تيك توك');
+        }
+      }
+
+      if (results.length >= 6) break;
+    }
+  } catch (err) {
+    console.error('[TT_PLAYWRIGHT_ERR]', err.message);
+  } finally {
+    if (context) await context.close().catch(() => {});
+  }
+
+  return results;
+}
+
+async function refillReelsQueue(platform) {
+  const seenSet = new Set(userState.seenReels || []);
+  if (platform === 'yt') {
+    const items = await fetchYouTubeRealShortsSequence(seenSet);
+    for (const it of items) {
+      reelsQueue.yt.push(it);
+      seenSet.add(it.id);
+    }
+  } else {
+    const items = await fetchTikTokForYouFeed(seenSet);
+    for (const it of items) {
+      reelsQueue.tt.push(it);
+      seenSet.add(it.id);
+    }
+  }
+}
+
+// تحميل فيديو تيك توك عبر yt-dlp مع Referer، وإذا تعذر يتم سحبه عبر متصفح Chromium بالكوكيز
+async function downloadTikTokReelFile(item, outFile) {
+  try {
+    await runYtDlp([
+      '-f', 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b',
+      '--merge-output-format', 'mp4',
+      '--add-header', 'Referer:https://www.tiktok.com/',
+      '--postprocessor-args', 'ffmpeg:-movflags +faststart',
+      '-o', outFile,
+      item.url
+    ], {
+      cookieType: 'tt',
+      extraArgs: ['--impersonate', 'chrome'],
+      timeoutMs: 90000
+    });
+    if (fs.existsSync(outFile) && fs.statSync(outFile).size > 15000) return true;
+  } catch (_) {}
+
+  // خطة بديلة: سحب الفيديو مباشرة من داخل متصفح Chromium بالكوكيز والـ Referer
+  let context = null;
+  try {
+    const browser = await getPlaywrightBrowser();
+    context = await browser.newContext({
+      userAgent: CHROME_UA,
+      extraHTTPHeaders: { 'Referer': 'https://www.tiktok.com/' }
+    });
+    if (HAS_TT_COOKIES) {
+      const ttCookies = parseNetscapeCookiesForBrowser('/tmp/tt_cookies.txt');
+      if (ttCookies.length) await context.addCookies(ttCookies);
+    }
+
+    if (item.directVideoUrl) {
+      const apiRes = await context.request.get(item.directVideoUrl, {
+        headers: { 'Referer': 'https://www.tiktok.com/' },
+        timeout: 45000
+      });
+      if (apiRes.ok()) {
+        const buf = await apiRes.body();
+        if (buf.length > 15000) {
+          fs.writeFileSync(outFile, buf);
+          return true;
+        }
+      }
+    }
+
+    const page = await context.newPage();
+    let capturedBuffer = null;
+    page.on('response', async (resp) => {
+      try {
+        const ct = resp.headers()['content-type'] || '';
+        if (!capturedBuffer && (ct.includes('video/mp4') || resp.url().includes('mime_type=video_mp4'))) {
+          const b = await resp.body();
+          if (b.length > 30000) capturedBuffer = b;
+        }
+      } catch (_) {}
+    });
+
+    await page.goto(item.url, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    await page.waitForTimeout(4000);
+    if (capturedBuffer) {
+      fs.writeFileSync(outFile, capturedBuffer);
+      return true;
+    }
+  } catch (err) {
+    console.error('[TT_BROWSER_DL_ERR]', err.message);
+  } finally {
+    if (context) await context.close().catch(() => {});
+  }
+
+  return false;
 }
 
 const bot = new Bot(BOT_TOKEN);
@@ -663,7 +1025,7 @@ bot.catch((err) => {
 
 bot.use(async (ctx, next) => {
   const fromId = String(ctx.from?.id || '');
-  if (OWNER_ID && fromId !== OWNER_ID) return;
+  if (OWNER_IDS.length > 0 && !OWNER_IDS.includes(fromId)) return;
   await next();
 });
 
@@ -688,33 +1050,39 @@ async function sendNextReel(chatId, platform) {
   const item = reelsQueue[platform].shift();
   if (!item) {
     await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+    const ttMsg =
+      `⚠️ تيك توك حظر جلب فيديوهات جديدة حالياً.\n` +
+      `تأكد إنو ملف كوكيز تيك توك (*TT_COOKIES*) مستخرج حديثاً من متصفحك (بعد تسجيل الدخول)، أو دز أي رابط فيديو تيك توك مباشرة وأسحبه إلك فوراً.`;
     return bot.api.sendMessage(
       chatId,
-      platform === 'tt'
-        ? '⚠️ تيك توك حالياً مقيّد البحث من السيرفر، تكدر تدز أي رابط تيك توك مباشرة وأسحبه إلك، أو جرّب يوتيوب Shorts!'
-        : '❌ ما لكيت مقاطع جديدة حالياً، جرّب مرة ثانية.',
-      { reply_markup: getMainMenuKeyboard() }
+      platform === 'tt' ? ttMsg : '❌ ما لكيت مقاطع Shorts جديدة حالياً، جرّب مرة ثانية.',
+      { parse_mode: 'Markdown', reply_markup: getMainMenuKeyboard() }
     );
   }
 
-  userState.seenReels = [item.id, ...(userState.seenReels || [])].slice(0, 120);
+  userState.seenReels = [item.id, ...(userState.seenReels || [])].slice(0, 200);
   writeJson(STATE_FILE, userState);
 
   const id = Date.now();
   const outFile = `/tmp/reel_${id}.mp4`;
   try {
-    const targetUrl = item.url || `https://www.youtube.com/watch?v=${item.id}`;
-    await runYtDlp([
-      '-f', 'bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b',
-      '--merge-output-format', 'mp4',
-      '--postprocessor-args', 'ffmpeg:-movflags +faststart',
-      '-o', outFile,
-      targetUrl
-    ], {
-      cookieType: platform === 'yt' ? 'yt' : 'tt',
-      extraArgs: platform === 'tt' ? ['--impersonate', 'chrome'] : [],
-      timeoutMs: 120000
-    });
+    const targetUrl = item.url || `https://www.youtube.com/shorts/${item.id}`;
+    if (platform === 'yt') {
+      await runYtDlp([
+        '-f', 'bv*[height<=1280][ext=mp4]+ba[ext=m4a]/b[height<=1280][ext=mp4]/b',
+        '--merge-output-format', 'mp4',
+        '--add-header', 'Referer:https://www.youtube.com/shorts',
+        '--postprocessor-args', 'ffmpeg:-movflags +faststart',
+        '-o', outFile,
+        targetUrl
+      ], {
+        cookieType: 'yt',
+        timeoutMs: 120000
+      });
+    } else {
+      const ok = await downloadTikTokReelFile(item, outFile);
+      if (!ok) throw new Error('TikTok download failed');
+    }
 
     const jobId = saveJob({ url: targetUrl, title: item.title, uploader: item.uploader, channelId: item.channelId });
     const kb = new InlineKeyboard()
@@ -732,7 +1100,12 @@ async function sendNextReel(chatId, platform) {
   } catch (_) {
     await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
     cleanup(outFile);
-    return sendNextReel(chatId, platform);
+    if (reelsQueue[platform].length > 0) {
+      return sendNextReel(chatId, platform);
+    }
+    return bot.api.sendMessage(chatId, '⚠️ تعذر تحميل هذا المقطع، اضغط التالي أو جرّب مرة ثانية.', {
+      reply_markup: new InlineKeyboard().text('⏭️ المقطع التالي', `reel_next:${platform}`).text('🏠 الرئيسية', 'menu:home')
+    });
   } finally {
     await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
     cleanup(outFile);
@@ -740,7 +1113,7 @@ async function sendNextReel(chatId, platform) {
 }
 
 async function checkSubscriptionsForNewVideos(manualCheck = false) {
-  if (!OWNER_ID || subscriptions.length === 0) return 0;
+  if (OWNER_IDS.length === 0 || subscriptions.length === 0) return 0;
 
   let newCount = 0;
   for (const sub of subscriptions) {
@@ -769,7 +1142,6 @@ async function checkSubscriptionsForNewVideos(manualCheck = false) {
         ], { cookieType: 'yt', timeoutMs: 15000 });
         const info = JSON.parse(rawInfo.trim().split('\n')[0]);
         if (info.is_live) typeBadge = '🔴 بث مباشر الآن';
-        else if (info.duration && info.duration <= 65) typeBadge = '⚡ مقطع Shorts جديد';
         if (info.duration) durationStr = `\n⏱ المدة: ${formatDuration(info.duration)}`;
       } catch (_) {}
 
@@ -788,20 +1160,22 @@ async function checkSubscriptionsForNewVideos(manualCheck = false) {
         `📌 العنوان: *${latest.title}*${durationStr}\n` +
         `📅 النشر: ${formatUploadDateExact(latest)}`;
 
-      try {
-        await bot.api.sendPhoto(OWNER_ID, `https://i.ytimg.com/vi/${latest.id}/hqdefault.jpg`, {
-          caption,
-          parse_mode: 'Markdown',
-          reply_markup: kb
-        });
-      } catch (_) {
-        await bot.api.sendMessage(OWNER_ID, caption, { reply_markup: kb });
+      for (const ownerChatId of OWNER_IDS) {
+        try {
+          await bot.api.sendPhoto(ownerChatId, `https://i.ytimg.com/vi/${latest.id}/hqdefault.jpg`, {
+            caption,
+            parse_mode: 'Markdown',
+            reply_markup: kb
+          });
+        } catch (_) {
+          await bot.api.sendMessage(ownerChatId, caption, { reply_markup: kb }).catch(() => {});
+        }
       }
     }
   }
 
-  if (manualCheck && newCount === 0 && OWNER_ID) {
-    await bot.api.sendMessage(OWNER_ID, `✅ فحصت كل قنواتك (${subscriptions.length} قناة)، ماكو شي جديد نازل هسه.`);
+  if (manualCheck && newCount === 0 && OWNER_IDS.length > 0) {
+    await bot.api.sendMessage(OWNER_IDS[0], `✅ فحصت كل قنواتك (${subscriptions.length} قناة)، ماكو شي جديد نازل هسه.`).catch(() => {});
   }
 
   return newCount;
@@ -823,7 +1197,10 @@ async function processMediaDownload(chatId, { url, title = '', uploader = '', qu
       try {
         return await runYtDlp(dlArgs, {
           cookieType: isTikTok ? 'tt' : 'none',
-          extraArgs: ['--impersonate', 'chrome']
+          extraArgs: [
+            '--impersonate', 'chrome',
+            ...(isTikTok ? ['--add-header', 'Referer:https://www.tiktok.com/'] : [])
+          ]
         });
       } catch (_) {}
     }
@@ -922,14 +1299,12 @@ async function processMediaDownload(chatId, { url, title = '', uploader = '', qu
     const durationSec = await getVideoDurationSec(outFile);
     const safeTitle = (title || 'video').replace(/[\\/:*?"<>|]/g, '_');
 
-    // سقف الرفع الرسمي لبوتات تليكرام هو 50 MB؛ نقسم عند أعلى حد آمن (47 MB)
     const MAX_TG_MB = 47;
     if (sizeMB > MAX_TG_MB && durationSec > 30) {
       const segSec = Math.max(45, Math.floor((44 / sizeMB) * durationSec));
       splitFiles = await splitVideoFile(outFile, segSec, id);
 
       if (splitFiles.length > 1) {
-        // إذا طلب المستخدم (كامل) ويا الرابط، ندزله كل المقاطع ورا بعض تلقائياً
         if (splitMode === 'full') {
           for (let i = 0; i < splitFiles.length; i++) {
             const partPath = splitFiles[i];
@@ -945,7 +1320,6 @@ async function processMediaDownload(chatId, { url, title = '', uploader = '', qu
           return;
         }
 
-        // بالوضع الافتراضي المرتب: نرسل المقطع الأول فقط + أزرار لبقية المقاطع
         const subJobId = saveJob({
           url,
           title,
@@ -1204,7 +1578,7 @@ bot.on('callback_query:data', async (ctx) => {
   if (data === 'menu:reels') {
     const kb = new InlineKeyboard()
       .text('▶️ يوتيوب Shorts', 'reel_start:yt')
-      .text('🎵 تيك توك Reels', 'reel_start:tt')
+      .text('🎵 تيك توك For You', 'reel_start:tt')
       .row()
       .text('🏠 رجوع للرئيسية', 'menu:home');
     return bot.api.sendMessage(chatId, '🎬 *قسم الريلز والشورتس*\nاختار المنصة اللي تريد تكلّب بيها مقطع ورا مقطع:', {
@@ -1304,7 +1678,7 @@ bot.on('callback_query:data', async (ctx) => {
     const helpText =
       `📜 *قائمة الأوامر والاختصارات السريعة:*\n\n` +
       `🎬 *التصفح والريلز:*\n` +
-      `• *ريلز* أو *شورتس* ⬅️ تقليب مقاطع يوتيوب وتيك توك بلا نهاية\n` +
+      `• *ريلز* أو *شورتس* ⬅️ تقليب شورتس يوتيوب وتيك توك For You بلا نهاية\n` +
       `• *مقترحات* أو *الرئيسية* ⬅️ مقترحات يوتيوب على ذوقك\n\n` +
       `🔍 *البحث والاشتراك:*\n` +
       `• اكتب اسم أي أغنية، حلقة، أو فيديو للبحث فوراً\n` +
@@ -1328,8 +1702,10 @@ bot.on('callback_query:data', async (ctx) => {
     return bot.api.sendMessage(
       chatId,
       `🟢 *البوت شغال 24/7 ومستقر 100%*\n` +
+      `👑 عدد الأونرات المصرّح لهم: ${OWNER_IDS.length}\n` +
       `🧠 ذكاء جمناي (Pro + Flash): ${process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف'}\n` +
       `🍪 كوكيز يوتيوب: ${HAS_YT_COOKIES ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
+      `🎵 كوكيز تيك توك: ${HAS_TT_COOKIES ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
       `🔔 قنوات الإشعارات: ${subscriptions.length} قناة\n` +
       `♻️ التجديد التلقائي للسيرفر: ${process.env.GH_TOKEN ? 'مفعّل ✅' : 'افتراضي'}`,
       { parse_mode: 'Markdown' }
@@ -1508,7 +1884,7 @@ bot.command('start', async (ctx) => {
     `هلا بيك عيني 👋 نورت البوت!\n\n` +
     `هذا البوت صار مساعدك الشخصي الشامل داخل تليكرام ويكدر يسويلك كل هذني:\n` +
     `• *البحث والتحميل من يوتيوب:* اكتب اسم أي أغنية، حلقة، أو فيديو وراح تطلعلك نتايج مرتبة ويا أزرار الدقة والتقسيم.\n` +
-    `• *تصفح الريلز والشورتس:* تكدر تكلّب بمقاطع يوتيوب وتيك توك واحد ورا الثاني بلا نهاية.\n` +
+    `• *تصفح الريلز والشورتس:* يوتيوب Shorts وتيك توك For You الطبيعي مقطع ورا مقطع بلا نهاية.\n` +
     `• *سحب أي رابط أو ملف:* دز أي رابط (يوتيوب، Kick، تيك توك، أو رابط ملف APK/ZIP/PDF) ويكصّه أو يحمله إلك.\n` +
     `• *إشعارات القنوات:* اشترك بأي قناة ويجيك إشعار أول ما تنزل فيديو أو تفتح بث مباشر.\n` +
     `• *دردشة جمناي (Pro):* اسألني أي سؤال دراسي، برمجي، أو عام وراح أجاوبك مباشرة.\n\n` +
@@ -1531,7 +1907,6 @@ bot.on('message:text', async (ctx) => {
     return ctx.reply('🏠 رجعنا للقائمة الرئيسية:', { reply_markup: getMainMenuKeyboard() });
   }
 
-  // وضع دردشة جمناي الحرة يعمل بنموذج gemini-2.5-pro للفهم العميق والأكواد
   if (userState.chatMode) {
     const waitMsg = await ctx.reply('🧠 ...');
     const aiReply = await askGemini(
@@ -1547,8 +1922,10 @@ bot.on('message:text', async (ctx) => {
   if (/^(حالة|فحص|ping|تيست|\/ping)$/i.test(text)) {
     return ctx.reply(
       `🟢 *البوت شغال 24/7 ومستقر 100%*\n` +
+      `👑 عدد الأونرات المصرّح لهم: ${OWNER_IDS.length}\n` +
       `🧠 ذكاء جمناي (Pro + Flash): ${process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف'}\n` +
       `🍪 كوكيز يوتيوب: ${HAS_YT_COOKIES ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
+      `🎵 كوكيز تيك توك: ${HAS_TT_COOKIES ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
       `🔔 قنوات الإشعارات: ${subscriptions.length} قناة\n` +
       `♻️ التجديد التلقائي: ${process.env.GH_TOKEN ? 'مفعّل ✅' : 'افتراضي'}`,
       { parse_mode: 'Markdown' }
@@ -1564,7 +1941,7 @@ bot.on('message:text', async (ctx) => {
   if (/^(ريلز|شورتس|الريلز|الشورتس|كلبلي|\/reels)$/i.test(text)) {
     const kb = new InlineKeyboard()
       .text('▶️ يوتيوب Shorts', 'reel_start:yt')
-      .text('🎵 تيك توك Reels', 'reel_start:tt');
+      .text('🎵 تيك توك For You', 'reel_start:tt');
     return ctx.reply('🎬 اختار المنصة اللي تريد تكلّب بيها:', { reply_markup: kb });
   }
 
@@ -1638,7 +2015,7 @@ bot.on('message:text', async (ctx) => {
       try {
         const res = await fetch(cleanUrl, {
           redirect: 'follow',
-          headers: { 'User-Agent': 'Mozilla/5.0' },
+          headers: { 'User-Agent': CHROME_UA },
           signal: AbortSignal.timeout(1000 * 60 * 6)
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1694,7 +2071,7 @@ bot.on('message:text', async (ctx) => {
         '--dump-json',
         '--skip-download'
       ], {
-        cookieType: /youtube\.com|youtu\.be/i.test(cleanUrl) ? 'yt' : 'none',
+        cookieType: /youtube\.com|youtu\.be/i.test(cleanUrl) ? 'yt' : (/tiktok\.com/i.test(cleanUrl) ? 'tt' : 'none'),
         extraArgs: ['--impersonate', 'chrome'],
         timeoutMs: 20000
       });
@@ -1754,7 +2131,7 @@ bot.on('message:text', async (ctx) => {
         if (decision.intent === 'reels') {
           const kb = new InlineKeyboard()
             .text('▶️ يوتيوب Shorts', 'reel_start:yt')
-            .text('🎵 تيك توك Reels', 'reel_start:tt');
+            .text('🎵 تيك توك For You', 'reel_start:tt');
           return ctx.reply('🎬 اختار المنصة اللي تريد تكلّب بيها:', { reply_markup: kb });
         }
         if (decision.intent === 'feed') {
@@ -1779,5 +2156,5 @@ setTimeout(() => checkSubscriptionsForNewVideos(false), 30000);
 setInterval(() => checkSubscriptionsForNewVideos(false), 10 * 60 * 1000);
 
 bot.start({
-  onStart: () => console.log('Iraqi Telegram Media & AI Bot (Pro) is online 24/7!')
+  onStart: () => console.log(`Iraqi Telegram Media & AI Bot (Pro) is online 24/7! Owners: ${OWNER_IDS.length}`)
 });
