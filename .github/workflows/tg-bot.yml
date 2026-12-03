@@ -43,11 +43,15 @@ jobs:
           OWNER_ID: ${{ secrets.OWNER_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
+          TT_COOKIES: ${{ secrets.TT_COOKIES }}
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p data
           if [ -n "$YT_COOKIES" ]; then
             printf "%s\n" "$YT_COOKIES" > /tmp/cookies.txt
+          fi
+          if [ -n "$TT_COOKIES" ]; then
+            printf "%s\n" "$TT_COOKIES" > /tmp/tt_cookies.txt
           fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -58,7 +62,7 @@ jobs:
             git reset HEAD . 2>/dev/null || true
             git add data/
             if ! git diff --cached --quiet; then
-              git commit -m "Sync bot subscriptions and preferences"
+              git commit -m "Sync bot data, subscriptions and state"
               git push origin main || true
             fi
           }
@@ -67,7 +71,7 @@ jobs:
 
           (
             while true; do
-              sleep 600
+              sleep 300
               save_data
             done
           ) &
