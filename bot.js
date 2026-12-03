@@ -36,6 +36,8 @@ if (!BOT_TOKEN) {
   process.exit(1);
 }
 
+const USE_LOCAL_API = Boolean((process.env.TG_API_ID || '').trim() && (process.env.TG_API_HASH || '').trim());
+
 const PORT = process.env.PORT || 7860;
 http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -341,7 +343,7 @@ function formatUploadDateExact(v) {
 }
 
 // =========================================================================
-// 1. محلل وساحب أي ملف مباشر أو رابط تحميل من أي موقع بالعالم
+// 1. محلل وساحب أي ملف مباشر أو رابط تحميل من أي موقع بالعالم (لحد 2GB)
 // =========================================================================
 function extractFilenameFromHeaders(res, fallbackUrl) {
   const disp = res.headers.get('content-disposition') || '';
@@ -387,27 +389,22 @@ function extractFilenameFromHeaders(res, fallbackUrl) {
 
 async function sendLocalFileToTelegram(chatId, tempFile, fileName, waitMsgId = null) {
   const sizeMB = fs.statSync(tempFile).size / (1024 * 1024);
-  if (sizeMB <= 48) {
+  const maxAllowedMB = USE_LOCAL_API ? 1950 : 48;
+
+  if (sizeMB <= maxAllowedMB) {
     await bot.api.sendDocument(chatId, new InputFile(tempFile, fileName), {
       caption: `📦 *${fileName}*\n💾 الحجم: ${sizeMB.toFixed(2)} MB`,
       parse_mode: 'Markdown'
     });
-  } else {
-    await execCmd('split', ['-b', '46M', '-d', '-a', '2', tempFile, `${tempFile}.part`], 60000);
-    const partFiles = fs.readdirSync('/tmp')
-      .filter((f) => f.startsWith(`${path.basename(tempFile)}.part`))
-      .sort()
-      .map((f) => `/tmp/${f}`);
-
-    for (let i = 0; i < partFiles.length; i++) {
-      await bot.api.sendDocument(chatId, new InputFile(partFiles[i], `${fileName}.part${i + 1}`), {
-        caption: `📦 *${fileName}* — الجزء ${i + 1} من ${partFiles.length}`,
-        parse_mode: 'Markdown'
-      });
-      cleanup(partFiles[i]);
-    }
+    if (waitMsgId) await bot.api.deleteMessage(chatId, waitMsgId).catch(() => {});
+    return;
   }
+
   if (waitMsgId) await bot.api.deleteMessage(chatId, waitMsgId).catch(() => {});
+  await bot.api.sendMessage(
+    chatId,
+    `⚠️ حجم الملف (${sizeMB.toFixed(1)} MB) يتجاوز الحد الأقصى المسموح حالياً (${maxAllowedMB} MB).`
+  );
 }
 
 async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl) {
@@ -430,7 +427,7 @@ async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl) {
 
   if (isKnownStreamingPlatform && !hasExplicitFileExt) return false;
 
-  // المحاولة 1: السحب المباشر عبر HTTP Fetch بدون Referer مرفوض
+  // المحاولة 1: السحب المباشر عبر HTTP Fetch
   try {
     const res = await fetch(targetUrl, {
       redirect: 'follow',
@@ -438,7 +435,7 @@ async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl) {
         'User-Agent': CHROME_UA,
         'Accept': '*/*'
       },
-      signal: AbortSignal.timeout(25000)
+      signal: AbortSignal.timeout(30000)
     });
 
     if (res.ok && res.body) {
@@ -462,7 +459,6 @@ async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl) {
           throw dlErr;
         }
       } else {
-        // إذا رجعت صفحة HTML (مثل MediaFire أو صفحات تحميل غير مباشرة)، نقرأها لاستخراج رابط الملف المباشر
         const htmlText = await res.text().catch(() => '');
         const directLinkMatch =
           htmlText.match(/href="(https?:\/\/download\d*\.mediafire\.com\/[^"]+)"/i) ||
@@ -477,7 +473,7 @@ async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl) {
     console.error('[FETCH_FILE_ERR]', err.message);
   }
 
-  // المحاولة 2: إذا كان الرابط محمي أو يتطلب متصفح Chromium لبدء التحميل التلقائي
+  // المحاولة 2: فتح الرابط بمتصفح Chromium إذا كان يتطلب نقرة تحميل أو جافاسكربت
   if (hasExplicitFileExt || /pixeldrain\.com|mediafire\.com|mega\.nz|dropbox\.com|sourceforge\.net|github\.com\/.*\/releases/i.test(targetUrl)) {
     let context = null;
     const waitMsg = await bot.api.sendMessage(chatId, '🌐 جاي أفتح الرابط بالمتصفح لسحب الملف...');
@@ -491,7 +487,6 @@ async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl) {
 
       let download = await downloadPromise;
       if (!download) {
-        // محاولة الضغط على زر التحميل إن وجد بالصفحة
         const btn = page.locator('a[download], a[href*="download"], button:has-text("Download"), a:has-text("Download")').first();
         if (await btn.count().catch(() => 0)) {
           const dl2 = page.waitForEvent('download', { timeout: 20000 }).catch(() => null);
@@ -520,7 +515,7 @@ async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl) {
 }
 
 // =========================================================================
-// 2. نظام ترجمة الملازم والملفات الذكي (مباشر + مختلط) وإخراج PDF
+// 2. نظام ترجمة الملازم والملفات الذكي (مباشر + مختلط + ملخص) وإخراج PDF
 // =========================================================================
 function escapeHtml(str) {
   return String(str || '')
@@ -537,7 +532,7 @@ function detectIsArabic(text) {
 }
 
 async function generateFormattedPdfFromSections(sections, { mode, targetLang, docTitle, outPdfPath }) {
-  const blocksHtml = sections.map((sec, idx) => {
+  const blocksHtml = sections.map((sec) => {
     const heading = sec.heading ? `<div class="sec-title">${escapeHtml(sec.heading)}</div>` : '';
     const origDir = detectIsArabic(sec.original) ? 'rtl' : 'ltr';
     const transDir = detectIsArabic(sec.translated) ? 'rtl' : 'ltr';
@@ -1422,7 +1417,9 @@ async function downloadTikTokReelFile(item, outFile) {
   return false;
 }
 
-const bot = new Bot(BOT_TOKEN);
+const bot = USE_LOCAL_API
+  ? new Bot(BOT_TOKEN, { client: { apiRoot: 'http://127.0.0.1:8081' } })
+  : new Bot(BOT_TOKEN);
 
 bot.catch((err) => {
   console.error('[GRAMMY_ERR]', err.message);
@@ -1706,9 +1703,9 @@ async function processMediaDownload(chatId, { url, title = '', uploader = '', qu
     const durationSec = await getVideoDurationSec(outFile);
     const safeTitle = (title || 'video').replace(/[\\/:*?"<>|]/g, '_');
 
-    const MAX_TG_MB = 47;
+    const MAX_TG_MB = USE_LOCAL_API ? 1900 : 47;
     if (sizeMB > MAX_TG_MB && durationSec > 30) {
-      const segSec = Math.max(45, Math.floor((44 / sizeMB) * durationSec));
+      const segSec = Math.max(45, Math.floor(((MAX_TG_MB - 5) / sizeMB) * durationSec));
       splitFiles = await splitVideoFile(outFile, segSec, id);
 
       if (splitFiles.length > 1) {
@@ -1979,12 +1976,19 @@ async function handleUploadedDocumentOrPhoto(ctx, { fileId, fileName, mimeType }
   const waitMsg = await ctx.reply(`📥 استلمت الملف (*${fileName}*)، جاي أجهز خيارات الترجمة...`, { parse_mode: 'Markdown' });
   try {
     const tgFile = await ctx.api.getFile(fileId);
-    const fileUrl = `https://api.telegram.org/file/bot${BOT_TOKEN}/${tgFile.file_path}`;
-    const res = await fetch(fileUrl, { signal: AbortSignal.timeout(30000) });
-    if (!res.ok) throw new Error('فشل تنزيل الملف من تليكرام');
+    const localBase = USE_LOCAL_API ? 'http://127.0.0.1:8081' : 'https://api.telegram.org';
+    const fileUrl = tgFile.file_path.startsWith('/')
+      ? tgFile.file_path
+      : `${localBase}/file/bot${BOT_TOKEN}/${tgFile.file_path}`;
 
     const localPath = `/tmp/src_${Date.now()}_${fileName.replace(/[\\/:*?"<>|]/g, '_')}`;
-    await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(localPath));
+    if (fs.existsSync(fileUrl)) {
+      fs.copyFileSync(fileUrl, localPath);
+    } else {
+      const res = await fetch(fileUrl, { signal: AbortSignal.timeout(30000) });
+      if (!res.ok) throw new Error('فشل تنزيل الملف من تليكرام');
+      await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(localPath));
+    }
 
     const docJobId = saveJob({
       type: 'doc_translate',
@@ -2181,8 +2185,8 @@ bot.on('callback_query:data', async (ctx) => {
       `📜 *قائمة الأوامر والاختصارات السريعة:*\n\n` +
       `📄 *ترجمة الملازم والملفات إلى PDF:*\n` +
       `• ارفع أو حوّل أي ملزمة PDF أو صورة صفحة محاضرة، واختار: ترجمة مباشرة (عربي/إنكليزي)، ترجمة مختلطة (النص الأصلي وتحته ترجمته)، أو ملخص.\n\n` +
-      `🔗 *تحليل وسحب أي رابط ملف بالعالم:*\n` +
-      `• الصق أي رابط (APK, PDF, ZIP, RAR, Pixeldrain, MediaFire...) وراح يحلله ويسحبه فوراً.\n\n` +
+      `🔗 *تحليل وسحب أي رابط ملف بالعالم (لحد 2GB):*\n` +
+      `• الصق أي رابط (APK, PDF, ZIP, RAR, Pixeldrain, MediaFire...) وراح يحلله ويسحبه كملف واحد كامل بدون تقسيم.\n\n` +
       `🎬 *التصفح والريلز والفيديوهات:*\n` +
       `• *ريلز* أو *شورتس* ⬅️ تقليب شورتس يوتيوب وتيك توك For You\n` +
       `• *مقترحات* / *اشترك بقناة [الاسم]* / *قنواتي*\n` +
@@ -2200,6 +2204,7 @@ bot.on('callback_query:data', async (ctx) => {
     return bot.api.sendMessage(
       chatId,
       `🟢 *البوت شغال 24/7 ومستقر 100%*\n` +
+      `📦 حد رفع الملفات: ${USE_LOCAL_API ? '2000 MB (2 GB) مفعّل ✅' : '50 MB (قياسي)'}\n` +
       `👑 عدد الأونرات المصرّح لهم: ${OWNER_IDS.length}\n` +
       `🧠 ذكاء جمناي (Pro + Flash): ${process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف'}\n` +
       `🍪 كوكيز يوتيوب: ${HAS_YT_COOKIES ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
@@ -2382,7 +2387,7 @@ bot.command('start', async (ctx) => {
     `هلا بيك عيني 👋 نورت البوت!\n\n` +
     `هذا البوت صار مساعدك الشخصي الشامل داخل تليكرام ويكدر يسويلك كل هذني:\n` +
     `• *ترجمة الملازم إلى PDF:* ارفع أو حوّل أي ملزمة PDF أو صورة صفحة محاضرة وراح يترجمها إلك (مباشر عربي/إنكليزي، أو مختلط النص الأصلي وتحته ترجمته) ويرجعها ملف PDF منسق.\n` +
-    `• *تحليل وسحب أي رابط ملف بالعالم:* دز أي رابط (APK, PDF, ZIP, Pixeldrain, MediaFire...) ويسحبه إلك فوراً.\n` +
+    `• *تحليل وسحب أي رابط ملف بالعالم (لحد 2GB):* دز أي رابط (APK, PDF, ZIP, Pixeldrain, MediaFire...) ويسحبه إلك كملف واحد كامل بدون تقسيم.\n` +
     `• *البحث والتحميل من يوتيوب:* اكتب اسم أي أغنية، حلقة، أو فيديو وراح تطلعلك نتايج مرتبة ويا أزرار الدقة والتقسيم.\n` +
     `• *تصفح الريلز والشورتس:* يوتيوب Shorts وتيك توك For You الطبيعي مقطع ورا مقطع.\n` +
     `• *إشعارات القنوات:* اشترك بأي قناة ويجيك إشعار أول ما تنزل فيديو أو تفتح بث مباشر.\n` +
@@ -2413,7 +2418,7 @@ bot.on('message:text', async (ctx) => {
     const surroundingText = text.replace(urlMatch[1], ' ').trim();
     const options = parseModifiers(surroundingText);
 
-    // 1. تحليل الرابط وسحبه كملف مباشر (APK, PDF, ZIP, Pixeldrain, MediaFire...)
+    // 1. تحليل الرابط وسحبه كملف مباشر كامل (APK, PDF, ZIP, Pixeldrain, MediaFire...)
     const downloadedAsFile = await tryAnalyzeAndDownloadAnyFile(chatId, cleanUrl);
     if (downloadedAsFile) return;
 
@@ -2473,6 +2478,7 @@ bot.on('message:text', async (ctx) => {
   if (/^(حالة|فحص|ping|تيست|\/ping)$/i.test(text)) {
     return ctx.reply(
       `🟢 *البوت شغال 24/7 ومستقر 100%*\n` +
+      `📦 حد رفع الملفات: ${USE_LOCAL_API ? '2000 MB (2 GB) مفعّل ✅' : '50 MB (قياسي)'}\n` +
       `👑 عدد الأونرات المصرّح لهم: ${OWNER_IDS.length}\n` +
       `🧠 ذكاء جمناي (Pro + Flash): ${process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف'}\n` +
       `🍪 كوكيز يوتيوب: ${HAS_YT_COOKIES ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
@@ -2614,6 +2620,13 @@ bot.on('message:text', async (ctx) => {
 setTimeout(() => checkSubscriptionsForNewVideos(false), 30000);
 setInterval(() => checkSubscriptionsForNewVideos(false), 10 * 60 * 1000);
 
-bot.start({
-  onStart: () => console.log(`Iraqi Telegram Media & AI Bot (Pro) is online 24/7! Owners: ${OWNER_IDS.length}`)
-});
+(async () => {
+  if (USE_LOCAL_API) {
+    try {
+      await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/logOut`);
+    } catch (_) {}
+  }
+  bot.start({
+    onStart: () => console.log(`Iraqi Telegram Media & AI Bot (Pro) is online 24/7! LocalAPI(2GB): ${USE_LOCAL_API} | Owners: ${OWNER_IDS.length}`)
+  });
+})();
