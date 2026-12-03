@@ -1,0 +1,9 @@
+{
+  "name": "tg-media-ai-bot",
+  "version": "1.0.0",
+  "description": "24/7 Telegram YouTube, Kick & Gemini AI Bot",
+  "main": "bot.js",
+  "dependencies": {
+    "grammy": "^1.31.0"
+  }
+}
