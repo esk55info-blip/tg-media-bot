@@ -21,13 +21,15 @@ if (!BOT_TOKEN) {
 const PORT = process.env.PORT || 7860;
 http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('Telegram Media & AI Bot is Running 24/7!');
+  res.end('Telegram Iraqi Media & AI Bot is Running 24/7!');
 }).listen(PORT, () => console.log('Health server listening on port', PORT));
 
 const DATA_DIR = path.join(__dirname, 'data');
 const CACHE_FILE = path.join(DATA_DIR, 'search_cache.json');
 const SUBS_FILE = path.join(DATA_DIR, 'subscriptions.json');
 const INTERESTS_FILE = path.join(DATA_DIR, 'interests.json');
+const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
+const STATE_FILE = path.join(DATA_DIR, 'user_state.json');
 
 function readJson(filePath, fallback) {
   try {
@@ -45,21 +47,40 @@ function writeJson(filePath, data) {
   } catch (_) {}
 }
 
-let searchCache = readJson(CACHE_FILE, { results: [], page: 0, query: '', mode: 'search' });
+let searchCache = readJson(CACHE_FILE, { results: [], page: 0, query: '', mode: 'search', fetchCount: 15 });
 let subscriptions = readJson(SUBS_FILE, []);
 let userInterests = readJson(INTERESTS_FILE, { channels: [], history: [] });
+let jobsStore = readJson(JOBS_FILE, {});
+let userState = readJson(STATE_FILE, { chatMode: false, reelsPlatform: 'yt', seenReels: [] });
+
+let reelsQueue = { yt: [], tt: [] };
+
+function saveJob(jobObj) {
+  const id = crypto.randomBytes(4).toString('hex');
+  jobsStore[id] = { ...jobObj, createdAt: Date.now() };
+  const keys = Object.keys(jobsStore);
+  if (keys.length > 80) {
+    for (const oldKey of keys.slice(0, keys.length - 80)) {
+      delete jobsStore[oldKey];
+    }
+  }
+  writeJson(JOBS_FILE, jobsStore);
+  return id;
+}
 
 function recordInterest(title, channel = '') {
   if (title) {
-    userInterests.history = [title, ...userInterests.history.filter((t) => t !== title)].slice(0, 20);
+    userInterests.history = [title, ...userInterests.history.filter((t) => t !== title)].slice(0, 25);
   }
   if (channel) {
-    userInterests.channels = [channel, ...userInterests.channels.filter((c) => c !== channel)].slice(0, 15);
+    userInterests.channels = [channel, ...userInterests.channels.filter((c) => c !== channel)].slice(0, 20);
   }
   writeJson(INTERESTS_FILE, userInterests);
 }
 
-const HAS_COOKIES = fs.existsSync('/tmp/cookies.txt');
+const HAS_YT_COOKIES = fs.existsSync('/tmp/cookies.txt');
+const HAS_TT_COOKIES = fs.existsSync('/tmp/tt_cookies.txt');
+
 const BASE_YTDLP_ARGS = [
   '--no-warnings',
   '--no-playlist',
@@ -87,21 +108,24 @@ function execCmd(bin, args, timeoutMs = 1000 * 60 * 12) {
   });
 }
 
-function runYtDlp(args, { useCookies = true, extraArgs = [], timeoutMs = 1000 * 60 * 12 } = {}) {
-  const cookieArgs = useCookies && HAS_COOKIES ? ['--cookies', '/tmp/cookies.txt'] : [];
+function runYtDlp(args, { cookieType = 'yt', extraArgs = [], timeoutMs = 1000 * 60 * 12 } = {}) {
+  let cookieArgs = [];
+  if (cookieType === 'yt' && HAS_YT_COOKIES) cookieArgs = ['--cookies', '/tmp/cookies.txt'];
+  if (cookieType === 'tt' && HAS_TT_COOKIES) cookieArgs = ['--cookies', '/tmp/tt_cookies.txt'];
   return execCmd('yt-dlp', [...BASE_YTDLP_ARGS, ...cookieArgs, ...extraArgs, ...args], timeoutMs);
 }
 
-async function askGemini(prompt, { jsonMode = false, timeoutMs = 15000 } = {}) {
+// محرك جمناي مع دعم نموذج Pro للفهم العميق ونموذج Flash للسرعة
+async function askGemini(prompt, { model = 'gemini-2.5-flash', jsonMode = false, timeoutMs = 20000 } = {}) {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return null;
 
-  try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const callModel = async (targetModel) => {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const body = {
       contents: [{ parts: [{ text: prompt }] }],
       generationConfig: {
-        temperature: 0.3,
+        temperature: 0.35,
         ...(jsonMode ? { responseMimeType: 'application/json' } : {})
       }
     };
@@ -116,6 +140,15 @@ async function askGemini(prompt, { jsonMode = false, timeoutMs = 15000 } = {}) {
     if (!res.ok) return null;
     const data = await res.json();
     return (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim() || null;
+  };
+
+  try {
+    const primary = await callModel(model);
+    if (primary) return primary;
+    if (model !== 'gemini-2.5-flash') {
+      return await callModel('gemini-2.5-flash');
+    }
+    return null;
   } catch (_) {
     return null;
   }
@@ -131,21 +164,6 @@ async function getYouTubeSuggestions(query) {
   } catch (_) {
     return [];
   }
-}
-
-async function downloadDirectFile(url, destPath) {
-  const res = await fetch(url, {
-    redirect: 'follow',
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-    },
-    signal: AbortSignal.timeout(1000 * 60 * 6)
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  if (contentType.includes('text/html')) throw new Error('HTML_PAGE');
-  const fileStream = fs.createWriteStream(destPath);
-  await pipeline(Readable.fromWeb(res.body), fileStream);
 }
 
 function cleanup(targets) {
@@ -190,7 +208,7 @@ function formatViews(num) {
   return String(n);
 }
 
-function formatRelativeUploadTime(v) {
+function formatUploadDateExact(v) {
   let uploadMs = 0;
   if (v.timestamp && !isNaN(v.timestamp)) {
     uploadMs = Number(v.timestamp) * 1000;
@@ -204,7 +222,14 @@ function formatRelativeUploadTime(v) {
     if (!isNaN(parsed)) uploadMs = parsed;
   }
 
-  if (!uploadMs) return 'غير محدد';
+  if (!uploadMs) {
+    return v.is_live ? '🔴 بث مباشر الآن' : 'حديثاً';
+  }
+
+  const d = new Date(uploadMs);
+  const monthsAr = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+  const exactStr = `${d.getUTCDate()} ${monthsAr[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+
   const diffSec = Math.max(0, Math.floor((Date.now() - uploadMs) / 1000));
   const mins = Math.floor(diffSec / 60);
   const hours = Math.floor(diffSec / 3600);
@@ -212,11 +237,14 @@ function formatRelativeUploadTime(v) {
   const months = Math.floor(days / 30);
   const years = Math.floor(days / 365);
 
-  if (mins < 60) return `قبل ${Math.max(1, mins)} دقيقة`;
-  if (hours < 24) return hours === 1 ? 'قبل ساعة' : hours === 2 ? 'قبل ساعتين' : `قبل ${hours} ساعات`;
-  if (days < 30) return days === 1 ? 'قبل يوم' : days === 2 ? 'قبل يومين' : `قبل ${days} أيام`;
-  if (months < 12) return months === 1 ? 'قبل شهر' : months === 2 ? 'قبل شهرين' : `قبل ${months} أشهر`;
-  return years === 1 ? 'قبل سنة' : years === 2 ? 'قبل سنتين' : `قبل ${years} سنوات`;
+  let rel = '';
+  if (mins < 60) rel = `قبل ${Math.max(1, mins)} دقيقة`;
+  else if (hours < 24) rel = hours === 1 ? 'قبل ساعة' : hours === 2 ? 'قبل ساعتين' : `قبل ${hours} ساعات`;
+  else if (days < 30) rel = days === 1 ? 'قبل يوم' : days === 2 ? 'قبل يومين' : `قبل ${days} أيام`;
+  else if (months < 12) rel = months === 1 ? 'قبل شهر' : months === 2 ? 'قبل شهرين' : `قبل ${months} أشهر`;
+  else rel = years === 1 ? 'قبل سنة' : years === 2 ? 'قبل سنتين' : `قبل ${years} سنوات`;
+
+  return `${rel} (${exactStr})`;
 }
 
 async function getVideoDurationSec(filePath) {
@@ -259,6 +287,7 @@ function parseModifiers(rawMod) {
   let splitMode = 'auto';
   let section = '';
   let sectionLabel = '';
+  let hasExplicitQuality = false;
 
   const explicitRange = text.match(/(\d{1,2}:\d{2}(?::\d{2})?)\s*[-–—]\s*(\d{1,2}:\d{2}(?::\d{2})?)/);
   if (explicitRange) {
@@ -321,33 +350,35 @@ function parseModifiers(rawMod) {
     .filter(Boolean);
 
   for (const t of tokens) {
-    if (t === 'صوت' || t === 'mp3' || t === 'ص') quality = 'audio';
-    else if (t === '360' || t === 'ضعيف') quality = '360';
-    else if (t === '480') quality = '480';
-    else if (t === '720' || t === 'عالي' || t === 'عالية' || t === 'ع') quality = '720';
-    else if (t === '1080' || t === 'فول' || t === 'ف') quality = '1080';
-    else if (t === 'مقسم' || t === 'اجزاء' || t === 'أجزاء' || t === 'ق') splitMode = 'split';
-    else if (t === 'كامل' || t === 'ك') splitMode = 'full';
+    if (t === 'صوت' || t === 'mp3' || t === 'ص') { quality = 'audio'; hasExplicitQuality = true; }
+    else if (t === '360' || t === 'ضعيف') { quality = '360'; hasExplicitQuality = true; }
+    else if (t === '480') { quality = '480'; hasExplicitQuality = true; }
+    else if (t === '720' || t === 'عالي' || t === 'عالية' || t === 'ع') { quality = '720'; hasExplicitQuality = true; }
+    else if (t === '1080' || t === 'فول' || t === 'ف') { quality = '1080'; hasExplicitQuality = true; }
+    else if (t === 'مقسم' || t === 'اجزاء' || t === 'أجزاء' || t === 'ق' || t === 'نص') splitMode = 'split';
+    else if (t === 'كامل' || t === 'كلها' || t === 'ك') splitMode = 'full';
   }
 
-  return { quality, splitMode, section, sectionLabel };
+  return { quality, splitMode, section, sectionLabel, hasExplicitQuality };
 }
 
 function mapVideoItem(v) {
   return {
     id: v.id,
-    title: v.title,
+    url: v.webpage_url || v.url || (v.id?.length === 11 ? `https://www.youtube.com/watch?v=${v.id}` : ''),
+    title: v.title || 'بدون عنوان',
     duration: v.duration || 0,
-    uploader: v.uploader || v.channel || 'YouTube',
+    uploader: v.uploader || v.channel || v.creator || 'YouTube',
     channelId: v.channel_id || '',
     timestamp: v.timestamp || v.release_timestamp || 0,
     upload_date: v.upload_date || '',
     published: v.published || '',
-    viewCount: v.view_count || 0
+    viewCount: v.view_count || 0,
+    is_live: Boolean(v.is_live)
   };
 }
 
-async function fetchYouTubeEntries(ytTarget, limit = 10) {
+async function fetchYouTubeEntries(ytTarget, limit = 15) {
   const parseLines = (raw) => {
     const seen = new Set();
     return raw
@@ -368,10 +399,10 @@ async function fetchYouTubeEntries(ytTarget, limit = 10) {
     const raw = await runYtDlp([
       ytTarget,
       '--dump-json',
-      '--no-download',
+      '--skip-download',
       '--ignore-errors',
       '--extractor-args', 'youtube:player_skip=webpage,configs,js;skip=hls,dash'
-    ], { timeoutMs: 22000 });
+    ], { cookieType: 'yt', timeoutMs: 25000 });
     const items = parseLines(raw);
     if (items.length > 0) return items;
   } catch (_) {}
@@ -381,11 +412,11 @@ async function fetchYouTubeEntries(ytTarget, limit = 10) {
     '--dump-json',
     '--flat-playlist',
     '--ignore-errors'
-  ], { timeoutMs: 25000 });
+  ], { cookieType: 'yt', timeoutMs: 25000 });
   return parseLines(rawFlat);
 }
 
-async function smartYouTubeSearch(rawQuery) {
+async function smartYouTubeSearch(rawQuery, fetchCount = 15) {
   let usedQuery = rawQuery.trim();
   let correctionNote = '';
 
@@ -393,12 +424,12 @@ async function smartYouTubeSearch(rawQuery) {
     const suggestions = await getYouTubeSuggestions(usedQuery);
     if (suggestions.length > 0) {
       usedQuery = suggestions[0];
-      correctionNote = `💡 تم توسيع البحث تلقائياً إلى: *${usedQuery}*`;
+      correctionNote = `💡 وسّعت البحث تلقائياً إلى: *${usedQuery}*`;
     }
   }
 
   try {
-    const items = await fetchYouTubeEntries(`ytsearch10:${usedQuery}`, 10);
+    const items = await fetchYouTubeEntries(`ytsearch${fetchCount}:${usedQuery}`, fetchCount);
     if (items.length > 0) return { items, usedQuery, correctionNote };
   } catch (_) {}
 
@@ -406,12 +437,12 @@ async function smartYouTubeSearch(rawQuery) {
   for (const sug of suggestions.slice(0, 2)) {
     if (sug.toLowerCase() === usedQuery.toLowerCase()) continue;
     try {
-      const items = await fetchYouTubeEntries(`ytsearch10:${sug}`, 10);
+      const items = await fetchYouTubeEntries(`ytsearch${fetchCount}:${sug}`, fetchCount);
       if (items.length > 0) {
         return {
           items,
           usedQuery: sug,
-          correctionNote: `💡 تم البحث بأقرب اقتراح من يوتيوب: *${sug}*`
+          correctionNote: `💡 بحثت بأقرب اقتراح من يوتيوب: *${sug}*`
         };
       }
     } catch (_) {}
@@ -424,12 +455,12 @@ async function smartYouTubeSearch(rawQuery) {
 
   if (fixedQuery && fixedQuery.toLowerCase() !== usedQuery.toLowerCase()) {
     try {
-      const items = await fetchYouTubeEntries(`ytsearch10:${fixedQuery}`, 10);
+      const items = await fetchYouTubeEntries(`ytsearch${fetchCount}:${fixedQuery}`, fetchCount);
       if (items.length > 0) {
         return {
           items,
           usedQuery: fixedQuery,
-          correctionNote: `🤖 تم تصحيح البحث تلقائياً إلى: *${fixedQuery}*`
+          correctionNote: `🤖 صححت عبارة البحث تلقائياً إلى: *${fixedQuery}*`
         };
       }
     } catch (_) {}
@@ -439,7 +470,7 @@ async function smartYouTubeSearch(rawQuery) {
 }
 
 async function subscribeRealYouTubeAccount(channelId) {
-  if (!HAS_COOKIES || !channelId) return false;
+  if (!HAS_YT_COOKIES || !channelId) return false;
   try {
     const cookieLines = fs.readFileSync('/tmp/cookies.txt', 'utf8').split('\n');
     const cookiePairs = [];
@@ -529,9 +560,9 @@ async function buildYouTubeRecommendations() {
     }
   };
 
-  if (HAS_COOKIES) {
+  if (HAS_YT_COOKIES) {
     try {
-      const homeItems = await fetchYouTubeEntries('https://www.youtube.com', 8);
+      const homeItems = await fetchYouTubeEntries('https://www.youtube.com', 10);
       addUnique(homeItems);
     } catch (_) {}
   }
@@ -545,27 +576,83 @@ async function buildYouTubeRecommendations() {
   if (seedTopics.length > 0) {
     const aiQueriesRaw = await askGemini(
       `بناءً على اهتمامات المستخدم التالية في يوتيوب: ${seedTopics.join(' | ')}\n` +
-      `اقترح 2 عبارات بحث قصيرة لاكتشاف فيديوهات أو حلقات جديدة وممتعة تناسب ذوقه بالضبط.\n` +
-      `أرجع النتيجة بصيغة JSON مصفوفة نصوص فقط مثل: ["عبارة 1", "عبارة 2"]`,
+      `اقترح 2 عبارات بحث قصيرة لاكتشاف فيديوهات أو حلقات جديدة وممتعة تناسب ذوقه.\n` +
+      `أرجع JSON مصفوفة نصوص فقط مثل: ["عبارة 1", "عبارة 2"]`,
       { jsonMode: true, timeoutMs: 8000 }
     );
     if (aiQueriesRaw) {
       try {
         const queries = JSON.parse(aiQueriesRaw);
         for (const q of queries.slice(0, 2)) {
-          const items = await fetchYouTubeEntries(`ytsearch4:${q}`, 4);
+          const items = await fetchYouTubeEntries(`ytsearch5:${q}`, 5);
           addUnique(items);
         }
       } catch (_) {}
     }
   }
 
-  if (collected.length < 4) {
-    const fallbackItems = await fetchYouTubeEntries('ytsearch8:أحدث فيديوهات يوتيوب العراق والعرب', 8);
+  if (collected.length < 5) {
+    const fallbackItems = await fetchYouTubeEntries('ytsearch12:أحدث فيديوهات يوتيوب العراق والعرب', 12);
     addUnique(fallbackItems);
   }
 
-  return collected.slice(0, 10);
+  return collected.slice(0, 15);
+}
+
+async function refillReelsQueue(platform) {
+  const seenSet = new Set(userState.seenReels || []);
+  const seed = userInterests.history[0] || userInterests.channels[0] || 'مقاطع قصيرة العراق والعرب';
+
+  if (platform === 'yt') {
+    const queries = [
+      `ytsearch15:${seed} #shorts`,
+      'ytsearch15:trending shorts العراق والعرب #shorts'
+    ];
+    for (const q of queries) {
+      try {
+        const items = await fetchYouTubeEntries(q, 15);
+        for (const it of items) {
+          if (!seenSet.has(it.id) && (!it.duration || it.duration <= 75)) {
+            reelsQueue.yt.push(it);
+            seenSet.add(it.id);
+          }
+        }
+      } catch (_) {}
+      if (reelsQueue.yt.length >= 6) break;
+    }
+  } else {
+    const ttQueries = [
+      `tiktoksearch12:${seed}`,
+      'tiktoksearch12:العراق ترند'
+    ];
+    for (const q of ttQueries) {
+      try {
+        const raw = await runYtDlp([
+          q,
+          '--dump-json',
+          '--flat-playlist',
+          '--impersonate', 'chrome'
+        ], { cookieType: 'tt', timeoutMs: 25000 });
+
+        const lines = raw.trim().split('\n').map((l) => { try { return JSON.parse(l); } catch (_) { return null; } }).filter(Boolean);
+        for (const v of lines) {
+          const vidUrl = v.webpage_url || v.url;
+          const vidId = v.id || vidUrl;
+          if (vidUrl && !seenSet.has(vidId)) {
+            reelsQueue.tt.push({
+              id: vidId,
+              url: vidUrl,
+              title: v.title || v.description || 'مقطع تيك توك',
+              uploader: v.uploader || v.creator || 'TikTok',
+              duration: v.duration || 0
+            });
+            seenSet.add(vidId);
+          }
+        }
+      } catch (_) {}
+      if (reelsQueue.tt.length >= 5) break;
+    }
+  }
 }
 
 const bot = new Bot(BOT_TOKEN);
@@ -574,12 +661,83 @@ bot.catch((err) => {
   console.error('[GRAMMY_ERR]', err.message);
 });
 
-// قفل الأمان: لا يستجيب إلا لصاحب الحساب فقط
 bot.use(async (ctx, next) => {
   const fromId = String(ctx.from?.id || '');
   if (OWNER_ID && fromId !== OWNER_ID) return;
   await next();
 });
+
+function getMainMenuKeyboard() {
+  return new InlineKeyboard()
+    .text('🎬 ريلز وشورتس', 'menu:reels')
+    .text('📺 مقترحات يوتيوب', 'menu:feed')
+    .row()
+    .text('🔔 اشتراكاتي', 'menu:subs')
+    .text('💬 دردشة جمناي', 'menu:chat')
+    .row()
+    .text('📜 الأوامر والمساعدة', 'menu:help')
+    .text('🟢 فحص البوت', 'menu:ping');
+}
+
+async function sendNextReel(chatId, platform) {
+  const waitMsg = await bot.api.sendMessage(chatId, '⏳ ثواني، جاي أجهزلك المقطع...');
+  if (reelsQueue[platform].length === 0) {
+    await refillReelsQueue(platform);
+  }
+
+  const item = reelsQueue[platform].shift();
+  if (!item) {
+    await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+    return bot.api.sendMessage(
+      chatId,
+      platform === 'tt'
+        ? '⚠️ تيك توك حالياً مقيّد البحث من السيرفر، تكدر تدز أي رابط تيك توك مباشرة وأسحبه إلك، أو جرّب يوتيوب Shorts!'
+        : '❌ ما لكيت مقاطع جديدة حالياً، جرّب مرة ثانية.',
+      { reply_markup: getMainMenuKeyboard() }
+    );
+  }
+
+  userState.seenReels = [item.id, ...(userState.seenReels || [])].slice(0, 120);
+  writeJson(STATE_FILE, userState);
+
+  const id = Date.now();
+  const outFile = `/tmp/reel_${id}.mp4`;
+  try {
+    const targetUrl = item.url || `https://www.youtube.com/watch?v=${item.id}`;
+    await runYtDlp([
+      '-f', 'bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b',
+      '--merge-output-format', 'mp4',
+      '--postprocessor-args', 'ffmpeg:-movflags +faststart',
+      '-o', outFile,
+      targetUrl
+    ], {
+      cookieType: platform === 'yt' ? 'yt' : 'tt',
+      extraArgs: platform === 'tt' ? ['--impersonate', 'chrome'] : [],
+      timeoutMs: 120000
+    });
+
+    const jobId = saveJob({ url: targetUrl, title: item.title, uploader: item.uploader, channelId: item.channelId });
+    const kb = new InlineKeyboard()
+      .text('⏭️ المقطع التالي', `reel_next:${platform}`)
+      .text('👍 عجبني', `jlike:${jobId}`)
+      .row()
+      .text('📥 دقات أخرى', `jopt:${jobId}`)
+      .text('🏠 الرئيسية', 'menu:home');
+
+    await bot.api.sendVideo(chatId, new InputFile(outFile, 'reel.mp4'), {
+      caption: `🎬 ${item.title}\n📺 ${item.uploader}`,
+      supports_streaming: true,
+      reply_markup: kb
+    });
+  } catch (_) {
+    await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+    cleanup(outFile);
+    return sendNextReel(chatId, platform);
+  } finally {
+    await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+    cleanup(outFile);
+  }
+}
 
 async function checkSubscriptionsForNewVideos(manualCheck = false) {
   if (!OWNER_ID || subscriptions.length === 0) return 0;
@@ -601,17 +759,34 @@ async function checkSubscriptionsForNewVideos(manualCheck = false) {
       writeJson(SUBS_FILE, subscriptions);
       newCount++;
 
+      let typeBadge = '🎬 فيديو جديد';
+      let durationStr = '';
+      try {
+        const rawInfo = await runYtDlp([
+          `https://www.youtube.com/watch?v=${latest.id}`,
+          '--dump-json',
+          '--skip-download'
+        ], { cookieType: 'yt', timeoutMs: 15000 });
+        const info = JSON.parse(rawInfo.trim().split('\n')[0]);
+        if (info.is_live) typeBadge = '🔴 بث مباشر الآن';
+        else if (info.duration && info.duration <= 65) typeBadge = '⚡ مقطع Shorts جديد';
+        if (info.duration) durationStr = `\n⏱ المدة: ${formatDuration(info.duration)}`;
+      } catch (_) {}
+
+      const jobId = saveJob({
+        url: `https://www.youtube.com/watch?v=${latest.id}`,
+        title: latest.title,
+        uploader: sub.channelName || latest.uploader
+      });
+
       const kb = new InlineKeyboard()
-        .text('🎬 فيديو 480p', `vid:${latest.id}:480`)
-        .text('🔥 HD 720p', `vid:${latest.id}:720`)
-        .row()
-        .text('🎵 صوت MP3', `vid:${latest.id}:audio`);
+        .text('📥 خيارات المشاهدة والتحميل', `jopt:${jobId}`);
 
       const caption =
-        `🔔 *إشعار حلقة / فيديو جديد!*\n` +
+        `🔔 *إشعار من اشتراكاتك (${typeBadge})*\n` +
         `📺 القناة: *${sub.channelName || latest.uploader}*\n` +
-        `🎬 العنوان: *${latest.title}*\n` +
-        `🕒 النشر: ${formatRelativeUploadTime(latest)}`;
+        `📌 العنوان: *${latest.title}*${durationStr}\n` +
+        `📅 النشر: ${formatUploadDateExact(latest)}`;
 
       try {
         await bot.api.sendPhoto(OWNER_ID, `https://i.ytimg.com/vi/${latest.id}/hqdefault.jpg`, {
@@ -626,55 +801,43 @@ async function checkSubscriptionsForNewVideos(manualCheck = false) {
   }
 
   if (manualCheck && newCount === 0 && OWNER_ID) {
-    await bot.api.sendMessage(OWNER_ID, `✅ تم فحص ${subscriptions.length} قناة مشترك بها، لا توجد حلقات جديدة حالياً.`);
+    await bot.api.sendMessage(OWNER_ID, `✅ فحصت كل قنواتك (${subscriptions.length} قناة)، ماكو شي جديد نازل هسه.`);
   }
 
   return newCount;
 }
 
-async function sendMediaToChat(chatId, url, { quality = '480', splitMode = 'auto', section = '', sectionLabel = '' } = {}, metaItem = null) {
+async function processMediaDownload(chatId, { url, title = '', uploader = '', quality = '480', splitMode = 'auto', section = '', sectionLabel = '', partNumber = 0, jobId = '' }) {
   const id = Date.now();
   let outFile = '';
   let splitFiles = [];
 
-  const customTitle = metaItem?.title || '';
-  if (metaItem) recordInterest(metaItem.title, metaItem.uploader);
+  if (title) recordInterest(title, uploader);
 
   const isYouTube = /(?:youtube\.com|youtu\.be)/i.test(url);
   const isKick = /kick\.com/i.test(url);
-  const sectionArgs = section ? ['--download-sections', section] : [];
+  const isTikTok = /tiktok\.com/i.test(url);
 
   const runSmartDownload = async (dlArgs) => {
-    if (isKick) {
+    if (isKick || isTikTok) {
       try {
         return await runYtDlp(dlArgs, {
-          useCookies: false,
+          cookieType: isTikTok ? 'tt' : 'none',
           extraArgs: ['--impersonate', 'chrome']
         });
       } catch (_) {}
     }
 
     try {
-      return await runYtDlp(dlArgs, { useCookies: isYouTube });
+      return await runYtDlp(dlArgs, { cookieType: isYouTube ? 'yt' : 'none' });
     } catch (firstErr) {
       try {
         return await runYtDlp(dlArgs, {
-          useCookies: false,
+          cookieType: 'none',
           extraArgs: ['--no-check-certificates', '--impersonate', 'chrome']
         });
       } catch (_) {
-        try {
-          return await runYtDlp(dlArgs, {
-            useCookies: false,
-            extraArgs: [
-              '--no-check-certificates',
-              '--user-agent',
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-            ]
-          });
-        } catch (_) {
-          throw firstErr;
-        }
+        throw firstErr;
       }
     }
   };
@@ -683,7 +846,37 @@ async function sendMediaToChat(chatId, url, { quality = '480', splitMode = 'auto
   try {
     const label = quality === 'audio' ? 'صوت MP3' : `دقة ${quality}p`;
     const rangeNote = sectionLabel ? ` | ⏱ ${sectionLabel}` : '';
-    statusMsg = await bot.api.sendMessage(chatId, `⏳ جاري التحميل (${label}${rangeNote})، انتظر قليلاً...`);
+    statusMsg = await bot.api.sendMessage(chatId, `⏳ جاي أحمّل (${label}${rangeNote})، انتظر شوية...`);
+
+    if (splitMode === 'split' && !section && !partNumber && quality !== 'audio') {
+      let totalDur = 0;
+      try {
+        const infoRaw = await runSmartDownload([url, '--dump-json', '--skip-download']);
+        const info = JSON.parse(infoRaw.trim().split('\n')[0]);
+        totalDur = info.duration || 0;
+        if (!title && info.title) title = info.title;
+      } catch (_) {}
+
+      if (totalDur > 1800) {
+        const totalParts = Math.ceil(totalDur / 1800);
+        const activeJobId = jobId || saveJob({ url, title, uploader, quality, totalParts, totalDur });
+        await bot.api.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
+
+        return processMediaDownload(chatId, {
+          url,
+          title,
+          uploader,
+          quality,
+          splitMode: 'single_part',
+          section: '*00:00:00-00:30:00',
+          sectionLabel: `الجزء 1 من ${totalParts} (0:00 - 0:30)`,
+          partNumber: 1,
+          jobId: activeJobId
+        });
+      }
+    }
+
+    const sectionArgs = section ? ['--download-sections', section] : [];
 
     if (quality === 'audio') {
       outFile = `/tmp/audio_${id}.mp3`;
@@ -698,9 +891,9 @@ async function sendMediaToChat(chatId, url, { quality = '480', splitMode = 'auto
       ]);
 
       const sizeMB = fs.statSync(outFile).size / (1024 * 1024);
-      const safeName = `${(customTitle || 'audio').replace(/[\\/:*?"<>|]/g, '_')}.mp3`;
+      const safeName = `${(title || 'audio').replace(/[\\/:*?"<>|]/g, '_')}.mp3`;
       await bot.api.sendAudio(chatId, new InputFile(outFile, safeName), {
-        caption: `🎵 ${customTitle || 'تم تحميل الصوت'}${rangeNote} (${sizeMB.toFixed(1)} MB)`
+        caption: `🎵 ${title || 'تم تحميل الصوت'}${rangeNote} (${sizeMB.toFixed(1)} MB)`
       });
       if (statusMsg) await bot.api.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
       return;
@@ -727,70 +920,152 @@ async function sendMediaToChat(chatId, url, { quality = '480', splitMode = 'auto
 
     const sizeMB = fs.statSync(outFile).size / (1024 * 1024);
     const durationSec = await getVideoDurationSec(outFile);
-    const safeTitle = (customTitle || (isKick ? 'kick_stream' : 'video')).replace(/[\\/:*?"<>|]/g, '_');
+    const safeTitle = (title || 'video').replace(/[\\/:*?"<>|]/g, '_');
 
-    // سقف الرفع الرسمي لبوتات تليكرام هو 50 MB للملف الواحد؛ لذا نقسم تلقائياً أي ملف يتجاوز 47 MB أو 30 دقيقة
+    // سقف الرفع الرسمي لبوتات تليكرام هو 50 MB؛ نقسم عند أعلى حد آمن (47 MB)
     const MAX_TG_MB = 47;
-    const MAX_PART_SEC = 1800;
-    const exceedsTgBotLimit = sizeMB > MAX_TG_MB;
-    const needsSplit =
-      exceedsTgBotLimit ||
-      (splitMode !== 'full' && (splitMode === 'split' || durationSec > MAX_PART_SEC));
-
-    if (needsSplit && durationSec > 45) {
-      const targetSec = exceedsTgBotLimit
-        ? Math.max(60, Math.min(MAX_PART_SEC, Math.floor((43 / sizeMB) * durationSec)))
-        : MAX_PART_SEC;
-
-      await bot.api.sendMessage(
-        chatId,
-        `✂️ جاري تقسيم الفيديو (${formatDuration(durationSec)} | ${sizeMB.toFixed(1)} MB) إلى أجزاء متتابعة لتشغيلها بسلاسة في تليكرام...`
-      );
-
-      splitFiles = await splitVideoFile(outFile, targetSec, id);
+    if (sizeMB > MAX_TG_MB && durationSec > 30) {
+      const segSec = Math.max(45, Math.floor((44 / sizeMB) * durationSec));
+      splitFiles = await splitVideoFile(outFile, segSec, id);
 
       if (splitFiles.length > 1) {
-        for (let i = 0; i < splitFiles.length; i++) {
-          const partPath = splitFiles[i];
-          const partMB = fs.statSync(partPath).size / (1024 * 1024);
-          await bot.api.sendVideo(chatId, new InputFile(partPath, `${safeTitle}_part${i + 1}.mp4`), {
-            caption: `🎬 ${customTitle || 'فيديو'}${rangeNote}\n📌 الجزء ${i + 1} من ${splitFiles.length} [${maxH}p] (${partMB.toFixed(1)} MB)`,
-            supports_streaming: true
-          });
+        // إذا طلب المستخدم (كامل) ويا الرابط، ندزله كل المقاطع ورا بعض تلقائياً
+        if (splitMode === 'full') {
+          for (let i = 0; i < splitFiles.length; i++) {
+            const partPath = splitFiles[i];
+            const partMB = fs.statSync(partPath).size / (1024 * 1024);
+            await bot.api.sendVideo(chatId, new InputFile(partPath, `${safeTitle}_${i + 1}.mp4`), {
+              caption: `🎬 ${title || 'فيديو'}${rangeNote}\n📌 المقطع ${i + 1} من ${splitFiles.length} [${maxH}p] (${partMB.toFixed(1)} MB)`,
+              supports_streaming: true
+            });
+          }
+          cleanup(outFile);
+          cleanup(splitFiles);
+          if (statusMsg) await bot.api.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
+          return;
         }
+
+        // بالوضع الافتراضي المرتب: نرسل المقطع الأول فقط + أزرار لبقية المقاطع
+        const subJobId = saveJob({
+          url,
+          title,
+          uploader,
+          quality,
+          subParts: splitFiles
+        });
+
+        const firstPart = splitFiles[0];
+        const firstMB = fs.statSync(firstPart).size / (1024 * 1024);
+
+        const partsKb = new InlineKeyboard();
+        for (let p = 2; p <= splitFiles.length; p++) {
+          partsKb.text(`▶️ مقطع ${p}`, `subpart:${subJobId}:${p}`);
+          if ((p - 1) % 3 === 0) partsKb.row();
+        }
+        partsKb.row().text('📥 دزلي البقية بالتتابع', `suball:${subJobId}`);
+
+        const jobMeta = jobId ? jobsStore[jobId] : null;
+        if (jobMeta && jobMeta.totalParts > 1) {
+          partsKb.row();
+          for (let tp = 1; tp <= jobMeta.totalParts; tp++) {
+            if (tp === partNumber) continue;
+            partsKb.text(`⏱ جزء ${tp}`, `getpart:${jobId}:${tp}`);
+            if (tp % 4 === 0) partsKb.row();
+          }
+        }
+
+        await bot.api.sendVideo(chatId, new InputFile(firstPart, `${safeTitle}_1.mp4`), {
+          caption:
+            `🎬 ${title || 'فيديو'}${rangeNote}\n` +
+            `📌 المقطع 1 من ${splitFiles.length} [${maxH}p] (${firstMB.toFixed(1)} MB)\n` +
+            `👇 اختار رقم المقطع التالي من تخلص مشاهدة:`,
+          supports_streaming: true,
+          reply_markup: partsKb
+        });
+
+        cleanup(outFile);
         if (statusMsg) await bot.api.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
         return;
       }
     }
 
+    const replyKb = new InlineKeyboard();
+    const jobMeta = jobId ? jobsStore[jobId] : null;
+    if (jobMeta && jobMeta.totalParts > 1) {
+      let btnCount = 0;
+      for (let tp = 1; tp <= jobMeta.totalParts; tp++) {
+        if (tp === partNumber) continue;
+        replyKb.text(`▶️ الجزء ${tp}`, `getpart:${jobId}:${tp}`);
+        btnCount++;
+        if (btnCount % 3 === 0) replyKb.row();
+      }
+    }
+
     await bot.api.sendVideo(chatId, new InputFile(outFile, `${safeTitle}.mp4`), {
-      caption: `✅ ${customTitle || 'تم التحميل'}${rangeNote} [${maxH}p] (${sizeMB.toFixed(1)} MB)`,
-      supports_streaming: true
+      caption: `✅ ${title || 'تم التحميل'}${rangeNote} [${maxH}p] (${sizeMB.toFixed(1)} MB)`,
+      supports_streaming: true,
+      ...(replyKb.inline_keyboard.length > 0 ? { reply_markup: replyKb } : {})
     });
 
     if (statusMsg) await bot.api.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
   } catch (err) {
     console.error('[DL_ERR]', err.message);
     const aiExplain = await askGemini(
-      `فشل تحميل هذا الرابط في أداة yt-dlp: ${url}\n` +
-      `رسالة الخطأ: ${err.message.slice(0, 400)}\n` +
-      `اشرح للمستخدم بالعربية في سطرين فقط سبب فشل الرابط واقترح حلاً بديلاً إن وجد.`
+      `فشل تحميل هذا الرابط: ${url}\nالخطأ: ${err.message.slice(0, 350)}\n` +
+      `اشرح للمستخدم باللهجة العراقية في سطرين فقط سبب الفشل واقترح حلاً بديلاً.`
     );
-    const reasonText = aiExplain ? `\n\n🤖 التشخيص: ${aiExplain}` : '';
-    await bot.api.sendMessage(chatId, `❌ تعذر تحميل الرابط:\n${err.message.slice(0, 220)}${reasonText}`);
+    const reasonText = aiExplain ? `\n\n🤖 السبب: ${aiExplain}` : '';
+    await bot.api.sendMessage(chatId, `❌ ما كدرت أحمّل هذا الرابط:\n${err.message.slice(0, 200)}${reasonText}`);
   } finally {
     cleanup(outFile);
-    cleanup(splitFiles);
+    if (statusMsg) await bot.api.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
   }
+}
+
+async function sendOptionsMenu(chatId, { title = '', duration = 0, targetPrefix, idRef, showQualities = false }) {
+  const durNote = duration ? `\n⏱ المدة: ${formatDuration(duration)}` : '';
+  const headerText = `⚙️ *خيارات المشاهدة والتحميل:*\n🎬 ${title || 'رابط خارجي'}${durNote}`;
+
+  const kb = new InlineKeyboard();
+  if (!showQualities) {
+    kb.text('🎬 تحميل مباشر (480p)', `${targetPrefix}_dl:${idRef}:480`)
+      .text('🎞️ اختيار الدقة', `${targetPrefix}_q:${idRef}`)
+      .row()
+      .text('✂️ تقسيم نص ساعة', `${targetPrefix}_sp:${idRef}:480`)
+      .text('🎵 صوت MP3', `${targetPrefix}_dl:${idRef}:audio`);
+  } else {
+    kb.text('📱 360p (خفيف)', `${targetPrefix}_dl:${idRef}:360`)
+      .text('🎬 480p (متوسط)', `${targetPrefix}_dl:${idRef}:480`)
+      .row()
+      .text('🔥 720p HD', `${targetPrefix}_dl:${idRef}:720`)
+      .text('💎 1080p Full HD', `${targetPrefix}_dl:${idRef}:1080`)
+      .row()
+      .text('✂️ 720p مقسم نص ساعة', `${targetPrefix}_sp:${idRef}:720`)
+      .text('🔙 رجوع', `${targetPrefix}_opt:${idRef}`);
+  }
+
+  return bot.api.sendMessage(chatId, headerText, { parse_mode: 'Markdown', reply_markup: kb });
 }
 
 async function showVideoCardsPage(chatId, pageIndex) {
   const perPage = 5;
   const start = pageIndex * perPage;
-  const slice = searchCache.results.slice(start, start + perPage);
 
+  if (start >= searchCache.results.length && searchCache.mode === 'search' && searchCache.query) {
+    const newLimit = (searchCache.fetchCount || 15) + 15;
+    const waitMsg = await bot.api.sendMessage(chatId, '🔎 جاي أجيبلك نتائج إضافية...');
+    const { items } = await smartYouTubeSearch(searchCache.query, newLimit);
+    await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+    if (items.length > searchCache.results.length) {
+      searchCache.results = items;
+      searchCache.fetchCount = newLimit;
+      writeJson(CACHE_FILE, searchCache);
+    }
+  }
+
+  const slice = searchCache.results.slice(start, start + perPage);
   if (!slice.length) {
-    return bot.api.sendMessage(chatId, 'لا توجد نتائج إضافية حالياً.');
+    return bot.api.sendMessage(chatId, 'ماكو نتائج إضافية بعد، جرّب تبحث بكلمة ثانية.');
   }
 
   for (let i = 0; i < slice.length; i++) {
@@ -799,22 +1074,22 @@ async function showVideoCardsPage(chatId, pageIndex) {
     const num = idx + 1;
     const viewsText = formatViews(v.viewCount) ? `  |  👁 ${formatViews(v.viewCount)}` : '';
     const cardCaption =
-      `${num}. ${v.title}\n` +
-      `📺 ${v.uploader || 'YouTube'}\n` +
-      `⏱ ${formatDuration(v.duration)}  |  📅 ${formatRelativeUploadTime(v)}${viewsText}`;
+      `*${num}.* ${v.title}\n` +
+      `📺 ${v.uploader}\n` +
+      `⏱ ${formatDuration(v.duration)}  |  📅 ${formatUploadDateExact(v)}${viewsText}`;
 
     const kb = new InlineKeyboard()
-      .text('🎬 480p', `dl:${idx}:480`)
-      .text('🔥 720p HD', `dl:${idx}:720`)
-      .text('💎 1080p', `dl:${idx}:1080`)
-      .row()
-      .text('🎵 صوت MP3', `dl:${idx}:audio`)
-      .text('🔔 اشتراك', `sub:${idx}`)
-      .text('👍 عجبني', `like:${idx}`);
+      .text('📥 خيارات التحميل', `s_opt:${idx}`)
+      .text('🔔 اشتراك', `s_sub:${idx}`);
+
+    if (searchCache.mode === 'feed') {
+      kb.row().text('👍 عجبني هذا المحتوى', `s_like:${idx}`);
+    }
 
     try {
       await bot.api.sendPhoto(chatId, `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`, {
         caption: cardCaption,
+        parse_mode: 'Markdown',
         reply_markup: kb
       });
     } catch (_) {
@@ -823,53 +1098,397 @@ async function showVideoCardsPage(chatId, pageIndex) {
     await new Promise((r) => setTimeout(r, 150));
   }
 
-  const hasMore = searchCache.results.length > start + perPage;
-  if (hasMore) {
-    const navKb = new InlineKeyboard().text('➡️ عرض المزيد من النتائج', `page:${pageIndex + 1}`);
-    await bot.api.sendMessage(chatId, `تم عرض النتائج (${start + 1} - ${start + slice.length}):`, {
-      reply_markup: navKb
-    });
+  const navKb = new InlineKeyboard();
+  if (searchCache.mode === 'feed') {
+    navKb.text('🔄 مقترحات جديدة', 'menu:feed').text('🏠 الرئيسية', 'menu:home');
+  } else {
+    navKb.text('➡️ التالي (نتائج أكثر)', `page:${pageIndex + 1}`).text('🏠 الرئيسية', 'menu:home');
   }
+
+  await bot.api.sendMessage(chatId, `📌 عرض (${start + 1} - ${start + slice.length}):`, { reply_markup: navKb });
 }
 
 async function executeSearch(chatId, rawQuery) {
-  const query = rawQuery.replace(/^(?:بحث|يوتيوب)\s+/i, '').trim();
-  const waitMsg = await bot.api.sendMessage(chatId, `🔍 جاري البحث في يوتيوب عن: "${query}"...`);
+  const query = rawQuery.replace(/^(?:بحث|يوتيوب|دورلي على|ابحث عن)\s+/i, '').trim();
+  const waitMsg = await bot.api.sendMessage(chatId, `🔍 جاي أدور بيوتيوب على: "${query}"...`);
 
-  const { items, correctionNote } = await smartYouTubeSearch(query);
+  const { items, correctionNote } = await smartYouTubeSearch(query, 15);
   await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
 
   if (!items.length) {
-    return bot.api.sendMessage(chatId, `❌ لم يتم العثور على نتائج مطابقة لعبارة "${query}".`);
+    return bot.api.sendMessage(chatId, `❌ ما لكيت نتائج لـ "${query}"، جرّب تكتب الاسم بشكل أوضح.`);
   }
 
   if (correctionNote) {
     await bot.api.sendMessage(chatId, correctionNote);
   }
 
-  searchCache = { results: items, page: 0, query, mode: 'search' };
+  searchCache = { results: items, page: 0, query, mode: 'search', fetchCount: 15 };
   writeJson(CACHE_FILE, searchCache);
   await showVideoCardsPage(chatId, 0);
 }
 
-// معالجة ضغطات الأزرار التفاعلية تحت الفيديوهات
+async function subscribeToChannelQuery(chatId, target) {
+  const waitMsg = await bot.api.sendMessage(chatId, `⏳ جاي أدور على القناة وأفعّل الاشتراك...`);
+  let channelId = '';
+  let channelName = '';
+  let latestVideoId = '';
+
+  try {
+    if (target.startsWith('http://') || target.startsWith('https://')) {
+      const rawInfo = await runYtDlp([target, '--playlist-items', '1', '--dump-json', '--flat-playlist'], { cookieType: 'yt', timeoutMs: 25000 });
+      const info = JSON.parse(rawInfo.trim().split('\n')[0]);
+      channelId = info.channel_id || info.playlist_channel_id || '';
+      channelName = info.channel || info.uploader || info.playlist_uploader || 'قناة يوتيوب';
+      latestVideoId = info.id || '';
+    } else {
+      const items = await fetchYouTubeEntries(`ytsearch5:${target}`, 5);
+      if (items.length > 0) {
+        const matched = items.find((it) => it.uploader.toLowerCase().includes(target.toLowerCase())) || items[0];
+        channelId = matched.channelId;
+        channelName = matched.uploader;
+        latestVideoId = matched.id;
+        if (!channelId) {
+          const rawInfo = await runYtDlp([`https://www.youtube.com/watch?v=${matched.id}`, '--dump-json', '--skip-download'], { cookieType: 'yt', timeoutMs: 20000 });
+          const info = JSON.parse(rawInfo.trim().split('\n')[0]);
+          channelId = info.channel_id || '';
+          channelName = info.channel || info.uploader || channelName;
+        }
+      }
+    }
+  } catch (_) {}
+
+  await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+
+  if (!channelId || !channelId.startsWith('UC')) {
+    return bot.api.sendMessage(chatId, `❌ ما كدرت ألكه قناة بهذا الاسم ("${target}")، جرّب تكتب اسم القناة الكامل أو تدز رابطها.`);
+  }
+
+  if (subscriptions.some((s) => s.channelId === channelId)) {
+    return bot.api.sendMessage(chatId, `✅ إنت مشترك أصلاً بقناة *${channelName}* وإشعاراتها شغالة.`, { parse_mode: 'Markdown' });
+  }
+
+  const realOk = await subscribeRealYouTubeAccount(channelId);
+  const rssVids = await fetchChannelRssVideos(channelId);
+  subscriptions.push({
+    channelId,
+    channelName,
+    lastVideoId: rssVids[0]?.id || latestVideoId || '',
+    addedAt: Date.now()
+  });
+  writeJson(SUBS_FILE, subscriptions);
+  recordInterest('', channelName);
+
+  const note = realOk
+    ? 'تم الاشتراك بحسابك الحقيقي على يوتيوب + تفعيل إشعارات تليكرام.'
+    : 'تم تفعيل إشعارات القناة هنا بتليكرام أول بأول.';
+
+  await bot.api.sendMessage(chatId, `🔔 *تم الاشتراك بنجاح!*\n📺 القناة: *${channelName}*\n${note}`, { parse_mode: 'Markdown' });
+}
+
 bot.on('callback_query:data', async (ctx) => {
   const data = ctx.callbackQuery.data || '';
   const chatId = ctx.chat?.id;
   await ctx.answerCallbackQuery().catch(() => {});
   if (!chatId) return;
 
-  if (data.startsWith('dl:')) {
+  if (data === 'menu:home') {
+    userState.chatMode = false;
+    writeJson(STATE_FILE, userState);
+    return bot.api.sendMessage(chatId, '🏠 *القائمة الرئيسية — اختار اللي تريده:*', {
+      parse_mode: 'Markdown',
+      reply_markup: getMainMenuKeyboard()
+    });
+  }
+
+  if (data === 'menu:reels') {
+    const kb = new InlineKeyboard()
+      .text('▶️ يوتيوب Shorts', 'reel_start:yt')
+      .text('🎵 تيك توك Reels', 'reel_start:tt')
+      .row()
+      .text('🏠 رجوع للرئيسية', 'menu:home');
+    return bot.api.sendMessage(chatId, '🎬 *قسم الريلز والشورتس*\nاختار المنصة اللي تريد تكلّب بيها مقطع ورا مقطع:', {
+      parse_mode: 'Markdown',
+      reply_markup: kb
+    });
+  }
+
+  if (data.startsWith('reel_start:') || data.startsWith('reel_next:')) {
+    const platform = data.split(':')[1];
+    userState.reelsPlatform = platform;
+    writeJson(STATE_FILE, userState);
+    return sendNextReel(chatId, platform);
+  }
+
+  if (data === 'menu:feed') {
+    const waitMsg = await bot.api.sendMessage(chatId, '📺 جاي أجهزلك مقترحات يوتيوب على ذوقك...');
+    const feedItems = await buildYouTubeRecommendations();
+    await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+    if (!feedItems.length) return bot.api.sendMessage(chatId, 'ما كدرت أجيب مقترحات هسه، جرّب تبحث عن أي شي أول.');
+    searchCache = { results: feedItems, page: 0, query: 'مقترحات يوتيوب', mode: 'feed', fetchCount: 15 };
+    writeJson(CACHE_FILE, searchCache);
+    return showVideoCardsPage(chatId, 0);
+  }
+
+  if (data === 'menu:chat') {
+    userState.chatMode = true;
+    writeJson(STATE_FILE, userState);
+    const kb = new InlineKeyboard().text('🔙 الخروج من الدردشة', 'menu:home');
+    return bot.api.sendMessage(
+      chatId,
+      '💬 *دخلت وضع الدردشة الذكية (Gemini Pro)!*\nاسألني أي شي (دراسة، برمجة، ترجمة، كتابة، أو أي سالفة) وراح أجاوبك مباشرة بدون ما أبحث بيوتيوب.',
+      { parse_mode: 'Markdown', reply_markup: kb }
+    );
+  }
+
+  if (data === 'menu:subs') {
+    const kb = new InlineKeyboard()
+      .text('🔎 فحص القنوات هسه', 'subs:check')
+      .text('📥 استيراد قنواتي من يوتيوب', 'subs:import')
+      .row()
+      .text('🏠 الرئيسية', 'menu:home');
+
+    if (!subscriptions.length) {
+      return bot.api.sendMessage(
+        chatId,
+        '📭 ما عندك قنوات مضافة للإشعارات بعد.\nتكدر تكلي *"اشترك بقناة فلان"* أو تضغط *"استيراد قنواتي من يوتيوب"* بالأسفل:',
+        { parse_mode: 'Markdown', reply_markup: kb }
+      );
+    }
+    const list = subscriptions.map((s, i) => `${i + 1}. ${s.channelName}`).join('\n');
+    return bot.api.sendMessage(
+      chatId,
+      `🔔 *قنواتك المشترك بيها (${subscriptions.length} قناة):*\n\n${list}\n\n💡 لحذف قناة اكتب: *الغاء اشتراك 1*`,
+      { parse_mode: 'Markdown', reply_markup: kb }
+    );
+  }
+
+  if (data === 'subs:check') {
+    if (!subscriptions.length) return bot.api.sendMessage(chatId, 'ماكو قنوات مشترك بيها حالياً.');
+    await bot.api.sendMessage(chatId, '🔎 جاي أفحص قنواتك...');
+    return checkSubscriptionsForNewVideos(true);
+  }
+
+  if (data === 'subs:import') {
+    if (!HAS_YT_COOKIES) {
+      return bot.api.sendMessage(chatId, '⚠️ كوكيز يوتيوب غير مضافة حتى أستورد قنواتك.');
+    }
+    const waitMsg = await bot.api.sendMessage(chatId, '⏳ جاي أسحب القنوات المشترك بيها بحسابك على يوتيوب...');
+    try {
+      const raw = await runYtDlp([
+        'https://www.youtube.com/feed/channels',
+        '--dump-json',
+        '--flat-playlist'
+      ], { cookieType: 'yt', timeoutMs: 30000 });
+
+      const lines = raw.trim().split('\n').map((l) => { try { return JSON.parse(l); } catch (_) { return null; } }).filter(Boolean);
+      let imported = 0;
+      for (const ch of lines.slice(0, 25)) {
+        const cId = ch.channel_id || ch.id || '';
+        const cName = ch.title || ch.channel || ch.uploader || '';
+        if (cId.startsWith('UC') && cName && !subscriptions.some((s) => s.channelId === cId)) {
+          subscriptions.push({ channelId: cId, channelName: cName, lastVideoId: '', addedAt: Date.now() });
+          imported++;
+        }
+      }
+      writeJson(SUBS_FILE, subscriptions);
+      await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+      return bot.api.sendMessage(chatId, `✅ تم استيراد *${imported}* قناة من حسابك وتفعيل إشعاراتها! (المجموع صار ${subscriptions.length} قناة).`, { parse_mode: 'Markdown' });
+    } catch (_) {
+      await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+      return bot.api.sendMessage(chatId, '❌ ما كدرت أستورد القائمة تلقائياً، تكدر تضيف أي قناة بكتابة: *اشترك بقناة اسم القناة*.', { parse_mode: 'Markdown' });
+    }
+  }
+
+  if (data === 'menu:help') {
+    const helpText =
+      `📜 *قائمة الأوامر والاختصارات السريعة:*\n\n` +
+      `🎬 *التصفح والريلز:*\n` +
+      `• *ريلز* أو *شورتس* ⬅️ تقليب مقاطع يوتيوب وتيك توك بلا نهاية\n` +
+      `• *مقترحات* أو *الرئيسية* ⬅️ مقترحات يوتيوب على ذوقك\n\n` +
+      `🔍 *البحث والاشتراك:*\n` +
+      `• اكتب اسم أي أغنية، حلقة، أو فيديو للبحث فوراً\n` +
+      `• *اشترك بقناة [الاسم]* ⬅️ اشتراك حقيقي وتفعيل الإشعارات\n` +
+      `• *قنواتي* / *فحص القنوات* / *الغاء اشتراك 1*\n\n` +
+      `🔗 *الروابط والقص الزمني (يوتيوب، Kick، تيك توك، ملفات):*\n` +
+      `• الصق أي رابط لتطلعلك قائمة الخيارات، أو اكتب وياه:\n` +
+      `• *اول 3 ساعات [الرابط]* ⬅️ يسحب أول 3 ساعات فقط\n` +
+      `• *من ساعة 2 الى 4 [الرابط]* ⬅️ يسحب فترة محددة\n` +
+      `• *720 [الرابط]* أو *1080 كامل [الرابط]* ⬅️ تحميل بالدقة اللي تريدها\n\n` +
+      `💬 *الذكاء الاصطناعي (Gemini Pro):*\n` +
+      `• اضغط *دردشة جمناي* أو اكتب *سؤال [سؤالك]* لأي محادثة أو كود أو شرح`;
+
+    return bot.api.sendMessage(chatId, helpText, {
+      parse_mode: 'Markdown',
+      reply_markup: new InlineKeyboard().text('🏠 رجوع للرئيسية', 'menu:home')
+    });
+  }
+
+  if (data === 'menu:ping') {
+    return bot.api.sendMessage(
+      chatId,
+      `🟢 *البوت شغال 24/7 ومستقر 100%*\n` +
+      `🧠 ذكاء جمناي (Pro + Flash): ${process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف'}\n` +
+      `🍪 كوكيز يوتيوب: ${HAS_YT_COOKIES ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
+      `🔔 قنوات الإشعارات: ${subscriptions.length} قناة\n` +
+      `♻️ التجديد التلقائي للسيرفر: ${process.env.GH_TOKEN ? 'مفعّل ✅' : 'افتراضي'}`,
+      { parse_mode: 'Markdown' }
+    );
+  }
+
+  if (data.startsWith('s_opt:') || data.startsWith('s_q:')) {
+    const isQual = data.startsWith('s_q:');
+    const idx = parseInt(data.split(':')[1], 10);
+    const item = searchCache.results[idx];
+    if (!item) return bot.api.sendMessage(chatId, 'انتهت صلاحية هاي القائمة، ابحث من جديد.');
+    try { await ctx.deleteMessage(); } catch (_) {}
+    return sendOptionsMenu(chatId, {
+      title: item.title,
+      duration: item.duration,
+      targetPrefix: 's',
+      idRef: String(idx),
+      showQualities: isQual
+    });
+  }
+
+  if (data.startsWith('s_dl:') || data.startsWith('s_sp:')) {
+    const isSplit = data.startsWith('s_sp:');
     const [, idxStr, quality] = data.split(':');
     const item = searchCache.results[parseInt(idxStr, 10)];
-    if (!item) return bot.api.sendMessage(chatId, 'انتهت صلاحية هذه القائمة، ابحث من جديد.');
-    await sendMediaToChat(chatId, `https://www.youtube.com/watch?v=${item.id}`, { quality }, item);
+    if (!item) return bot.api.sendMessage(chatId, 'انتهت صلاحية هاي القائمة، ابحث من جديد.');
+    try { await ctx.deleteMessage(); } catch (_) {}
+    return processMediaDownload(chatId, {
+      url: `https://www.youtube.com/watch?v=${item.id}`,
+      title: item.title,
+      uploader: item.uploader,
+      quality,
+      splitMode: isSplit ? 'split' : 'auto'
+    });
+  }
+
+  if (data.startsWith('s_sub:')) {
+    const item = searchCache.results[parseInt(data.split(':')[1], 10)];
+    if (!item) return;
+    if (item.channelId && item.channelId.startsWith('UC')) {
+      if (subscriptions.some((s) => s.channelId === item.channelId)) {
+        return bot.api.sendMessage(chatId, `✅ إنت مشترك أصلاً بقناة *${item.uploader}*.`, { parse_mode: 'Markdown' });
+      }
+      await subscribeRealYouTubeAccount(item.channelId);
+      const rssVids = await fetchChannelRssVideos(item.channelId);
+      subscriptions.push({ channelId: item.channelId, channelName: item.uploader, lastVideoId: rssVids[0]?.id || item.id, addedAt: Date.now() });
+      writeJson(SUBS_FILE, subscriptions);
+      recordInterest('', item.uploader);
+      return bot.api.sendMessage(chatId, `🔔 تم الاشتراك وتفعيل إشعارات قناة: *${item.uploader}*`, { parse_mode: 'Markdown' });
+    }
+    return subscribeToChannelQuery(chatId, `https://www.youtube.com/watch?v=${item.id}`);
+  }
+
+  if (data.startsWith('s_like:')) {
+    const item = searchCache.results[parseInt(data.split(':')[1], 10)];
+    if (item) {
+      recordInterest(item.title, item.uploader);
+      return bot.api.sendMessage(chatId, `👍 عاشت ايدك، حفظت اهتمامك بـ (*${item.uploader}*) للمقترحات الجاية.`, { parse_mode: 'Markdown' });
+    }
     return;
   }
 
-  if (data.startsWith('vid:')) {
-    const [, videoId, quality] = data.split(':');
-    await sendMediaToChat(chatId, `https://www.youtube.com/watch?v=${videoId}`, { quality });
+  if (data.startsWith('jopt:') || data.startsWith('jq:')) {
+    const isQual = data.startsWith('jq:');
+    const jobId = data.split(':')[1];
+    const job = jobsStore[jobId];
+    if (!job) return bot.api.sendMessage(chatId, 'انتهت صلاحية هذا الرابط، دزه مرة ثانية.');
+    try { await ctx.deleteMessage(); } catch (_) {}
+    return sendOptionsMenu(chatId, {
+      title: job.title || job.url,
+      duration: job.duration || 0,
+      targetPrefix: 'j',
+      idRef: jobId,
+      showQualities: isQual
+    });
+  }
+
+  if (data.startsWith('jdl:') || data.startsWith('jsp:')) {
+    const isSplit = data.startsWith('jsp:');
+    const [, jobId, quality] = data.split(':');
+    const job = jobsStore[jobId];
+    if (!job) return bot.api.sendMessage(chatId, 'انتهت صلاحية هذا الرابط، دزه مرة ثانية.');
+    try { await ctx.deleteMessage(); } catch (_) {}
+    return processMediaDownload(chatId, {
+      url: job.url,
+      title: job.title,
+      uploader: job.uploader,
+      quality,
+      splitMode: isSplit ? 'split' : 'auto',
+      section: job.section || '',
+      sectionLabel: job.sectionLabel || '',
+      jobId
+    });
+  }
+
+  if (data.startsWith('jlike:')) {
+    const job = jobsStore[data.split(':')[1]];
+    if (job) {
+      recordInterest(job.title, job.uploader);
+      return bot.api.sendMessage(chatId, `👍 تم حفظ إعجابك بهذا المحتوى لتحسين الريلز والمقترحات.`);
+    }
+    return;
+  }
+
+  if (data.startsWith('getpart:')) {
+    const [, jobId, partStr] = data.split(':');
+    const partNum = parseInt(partStr, 10);
+    const job = jobsStore[jobId];
+    if (!job) return bot.api.sendMessage(chatId, 'انتهت صلاحية هذا الطلب، دز الرابط من جديد.');
+
+    const startSec = (partNum - 1) * 1800;
+    const endSec = Math.min(job.totalDur || partNum * 1800, partNum * 1800);
+    const startHms = secToHms(startSec);
+    const endHms = secToHms(endSec);
+
+    return processMediaDownload(chatId, {
+      url: job.url,
+      title: job.title,
+      uploader: job.uploader,
+      quality: job.quality || '480',
+      splitMode: 'single_part',
+      section: `*${startHms}-${endHms}`,
+      sectionLabel: `الجزء ${partNum} من ${job.totalParts} (${startHms.slice(0, 5)} - ${endHms.slice(0, 5)})`,
+      partNumber: partNum,
+      jobId
+    });
+  }
+
+  if (data.startsWith('subpart:')) {
+    const [, subJobId, numStr] = data.split(':');
+    const idx = parseInt(numStr, 10) - 1;
+    const job = jobsStore[subJobId];
+    if (!job || !job.subParts) return bot.api.sendMessage(chatId, 'انتهت صلاحية هذا المقطع.');
+
+    const filePath = job.subParts[idx];
+    if (filePath && fs.existsSync(filePath)) {
+      const partMB = fs.statSync(filePath).size / (1024 * 1024);
+      return bot.api.sendVideo(chatId, new InputFile(filePath, `part_${idx + 1}.mp4`), {
+        caption: `🎬 ${job.title || 'فيديو'}\n📌 المقطع ${idx + 1} من ${job.subParts.length} (${partMB.toFixed(1)} MB)`,
+        supports_streaming: true
+      });
+    }
+    return bot.api.sendMessage(chatId, '⚠️ تم تنظيف الملف المؤقت من السيرفر، أعد طلب الفيديو من جديد.');
+  }
+
+  if (data.startsWith('suball:')) {
+    const subJobId = data.split(':')[1];
+    const job = jobsStore[subJobId];
+    if (!job || !job.subParts) return bot.api.sendMessage(chatId, 'انتهت صلاحية هذا المقطع.');
+    for (let i = 1; i < job.subParts.length; i++) {
+      const fp = job.subParts[i];
+      if (fp && fs.existsSync(fp)) {
+        const partMB = fs.statSync(fp).size / (1024 * 1024);
+        await bot.api.sendVideo(chatId, new InputFile(fp, `part_${i + 1}.mp4`), {
+          caption: `🎬 ${job.title || 'فيديو'}\n📌 المقطع ${i + 1} من ${job.subParts.length} (${partMB.toFixed(1)} MB)`,
+          supports_streaming: true
+        });
+      }
+    }
     return;
   }
 
@@ -877,76 +1496,28 @@ bot.on('callback_query:data', async (ctx) => {
     const pageNum = parseInt(data.split(':')[1], 10);
     searchCache.page = pageNum;
     writeJson(CACHE_FILE, searchCache);
-    await showVideoCardsPage(chatId, pageNum);
-    return;
-  }
-
-  if (data.startsWith('like:')) {
-    const item = searchCache.results[parseInt(data.split(':')[1], 10)];
-    if (item) {
-      recordInterest(item.title, item.uploader);
-      await bot.api.sendMessage(chatId, `👍 تم حفظ اهتمامك بـ (${item.uploader}) لتحسين المقترحات القادمة.`);
-    }
-    return;
-  }
-
-  if (data.startsWith('sub:')) {
-    const item = searchCache.results[parseInt(data.split(':')[1], 10)];
-    if (!item) return;
-    let channelId = item.channelId;
-    let channelName = item.uploader;
-
-    if (!channelId) {
-      try {
-        const rawInfo = await runYtDlp([`https://www.youtube.com/watch?v=${item.id}`, '--dump-json', '--no-download'], { timeoutMs: 20000 });
-        const info = JSON.parse(rawInfo.trim().split('\n')[0]);
-        channelId = info.channel_id || '';
-        channelName = info.channel || info.uploader || channelName;
-      } catch (_) {}
-    }
-
-    if (!channelId || !channelId.startsWith('UC')) {
-      return bot.api.sendMessage(chatId, '❌ تعذر تحديد معرّف هذه القناة.');
-    }
-
-    if (subscriptions.some((s) => s.channelId === channelId)) {
-      return bot.api.sendMessage(chatId, `✅ أنت مشترك بالفعل في قناة (${channelName}).`);
-    }
-
-    const realOk = await subscribeRealYouTubeAccount(channelId);
-    const rssVids = await fetchChannelRssVideos(channelId);
-    subscriptions.push({
-      channelId,
-      channelName,
-      lastVideoId: rssVids[0]?.id || item.id,
-      addedAt: Date.now()
-    });
-    writeJson(SUBS_FILE, subscriptions);
-    recordInterest('', channelName);
-
-    const note = realOk
-      ? 'تم الاشتراك بحسابك الحقيقي على يوتيوب + تفعيل إشعارات تليكرام.'
-      : 'تم تفعيل إشعارات القناة في تليكرام فوراً.';
-    await bot.api.sendMessage(chatId, `🔔 تم الاشتراك في قناة: ${channelName}\n${note}`);
+    return showVideoCardsPage(chatId, pageNum);
   }
 });
 
 bot.command('start', async (ctx) => {
-  const mainKb = new InlineKeyboard()
-    .text('📺 مقترحات يوتيوب', 'cmd:feed')
-    .text('🔔 قنواتي', 'cmd:subs')
-    .row()
-    .text('🟢 فحص حالة السيرفر', 'cmd:ping');
+  userState.chatMode = false;
+  writeJson(STATE_FILE, userState);
 
-  await ctx.reply(
-    `أهلاً بك في بوت الميديا والذكاء الاصطناعي المتكامل (24/7)!\n` +
-    `🆔 معرّف حسابك: ${ctx.from.id}\n\n` +
-    `• اكتب أي اسم للبحث في يوتيوب مع أزرار تحميل مباشرة.\n` +
-    `• الصق أي رابط (يوتيوب، Kick، تيك توك، إنستغرام، أو رابط مباشر).\n` +
-    `• للقص الزمني أرسل مثلاً: اول 3 ساعات https://kick.com/...\n` +
-    `• أرسل كلمة (مقترحات) لتصفح مقترحات يوتيوب، أو اسأل الذكاء الاصطناعي عن أي شيء.`,
-    { reply_markup: mainKb }
-  );
+  const welcomeMsg =
+    `هلا بيك عيني 👋 نورت البوت!\n\n` +
+    `هذا البوت صار مساعدك الشخصي الشامل داخل تليكرام ويكدر يسويلك كل هذني:\n` +
+    `• *البحث والتحميل من يوتيوب:* اكتب اسم أي أغنية، حلقة، أو فيديو وراح تطلعلك نتايج مرتبة ويا أزرار الدقة والتقسيم.\n` +
+    `• *تصفح الريلز والشورتس:* تكدر تكلّب بمقاطع يوتيوب وتيك توك واحد ورا الثاني بلا نهاية.\n` +
+    `• *سحب أي رابط أو ملف:* دز أي رابط (يوتيوب، Kick، تيك توك، أو رابط ملف APK/ZIP/PDF) ويكصّه أو يحمله إلك.\n` +
+    `• *إشعارات القنوات:* اشترك بأي قناة ويجيك إشعار أول ما تنزل فيديو أو تفتح بث مباشر.\n` +
+    `• *دردشة جمناي (Pro):* اسألني أي سؤال دراسي، برمجي، أو عام وراح أجاوبك مباشرة.\n\n` +
+    `👇 اختار من الأزرار بالأسفل أو اكتب طلبك مباشرة:`;
+
+  await ctx.reply(welcomeMsg, {
+    parse_mode: 'Markdown',
+    reply_markup: getMainMenuKeyboard()
+  });
 });
 
 bot.on('message:text', async (ctx) => {
@@ -954,44 +1525,77 @@ bot.on('message:text', async (ctx) => {
   const chatId = ctx.chat.id;
   if (!text || text.startsWith('/start')) return;
 
+  if (/^(رجوع|خروج|القائمة|القائمه|الرئيسية|الرئيسيه|\/menu)$/i.test(text)) {
+    userState.chatMode = false;
+    writeJson(STATE_FILE, userState);
+    return ctx.reply('🏠 رجعنا للقائمة الرئيسية:', { reply_markup: getMainMenuKeyboard() });
+  }
+
+  // وضع دردشة جمناي الحرة يعمل بنموذج gemini-2.5-pro للفهم العميق والأكواد
+  if (userState.chatMode) {
+    const waitMsg = await ctx.reply('🧠 ...');
+    const aiReply = await askGemini(
+      `أنت مساعد ذكي ودود تتحدث باللهجة العراقية المهذبة والواضحة (أو بالإنجليزية إذا طلب المستخدم شرحاً دراسياً أو كوداً برمجياً). أجب على رسالة المستخدم بدقة واحترافية:\n${text}`,
+      { model: 'gemini-2.5-pro', timeoutMs: 35000 }
+    );
+    await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+    return ctx.reply(aiReply || '❌ صار خلل بسيط بالاتصال، حاول مرة ثانية.', {
+      reply_markup: new InlineKeyboard().text('🔙 الخروج من الدردشة', 'menu:home')
+    });
+  }
+
   if (/^(حالة|فحص|ping|تيست|\/ping)$/i.test(text)) {
-    const aiStatus = process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف';
-    const cookieStatus = HAS_COOKIES ? 'مفعّلة ✅' : 'غير مضافة';
-    const patStatus = process.env.GH_TOKEN ? 'مفعّل ✅' : 'افتراضي';
     return ctx.reply(
-      `🟢 بوت تليكرام متصل وشغال 24/7 بدون توقف.\n` +
-      `🤖 الذكاء الاصطناعي (Gemini): ${aiStatus}\n` +
-      `🍪 كوكيز يوتيوب: ${cookieStatus}\n` +
-      `🔔 القنوات المشترك بها: ${subscriptions.length} قناة\n` +
-      `♻️ التجديد التلقائي للسيرفر: ${patStatus}`
+      `🟢 *البوت شغال 24/7 ومستقر 100%*\n` +
+      `🧠 ذكاء جمناي (Pro + Flash): ${process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف'}\n` +
+      `🍪 كوكيز يوتيوب: ${HAS_YT_COOKIES ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
+      `🔔 قنوات الإشعارات: ${subscriptions.length} قناة\n` +
+      `♻️ التجديد التلقائي: ${process.env.GH_TOKEN ? 'مفعّل ✅' : 'افتراضي'}`,
+      { parse_mode: 'Markdown' }
     );
   }
 
-  if (/^(مقترحات|المقترحات|الرئيسية|تصفح|اقترحلي|اقترح|\/feed)$/i.test(text)) {
-    const waitMsg = await ctx.reply('📺 جاري تجهيز مقترحات يوتيوب المخصصة لك...');
+  if (/^(الاوامر|الأوامر|مساعدة|المساعدة|\/help)$/i.test(text)) {
+    return ctx.reply('اضغط على زر الأوامر بالأسفل لعرض كل الاختصارات:', {
+      reply_markup: new InlineKeyboard().text('📜 عرض قائمة الأوامر', 'menu:help')
+    });
+  }
+
+  if (/^(ريلز|شورتس|الريلز|الشورتس|كلبلي|\/reels)$/i.test(text)) {
+    const kb = new InlineKeyboard()
+      .text('▶️ يوتيوب Shorts', 'reel_start:yt')
+      .text('🎵 تيك توك Reels', 'reel_start:tt');
+    return ctx.reply('🎬 اختار المنصة اللي تريد تكلّب بيها:', { reply_markup: kb });
+  }
+
+  if (/^(مقترحات|المقترحات|تصفح|اقترحلي|اقترح|\/feed)$/i.test(text)) {
+    const waitMsg = await ctx.reply('📺 جاي أجهزلك مقترحات يوتيوب على ذوقك...');
     const feedItems = await buildYouTubeRecommendations();
     await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
-    if (!feedItems.length) {
-      return ctx.reply('تعذر جلب المقترحات حالياً، جرّب البحث عن أي فيديو أولاً.');
-    }
-    searchCache = { results: feedItems, page: 0, query: 'مقترحات يوتيوب', mode: 'feed' };
+    if (!feedItems.length) return ctx.reply('ما كدرت أجيب مقترحات هسه، جرّب تبحث عن أي فيديو أول.');
+    searchCache = { results: feedItems, page: 0, query: 'مقترحات يوتيوب', mode: 'feed', fetchCount: 15 };
     writeJson(CACHE_FILE, searchCache);
     return showVideoCardsPage(chatId, 0);
   }
 
   if (/^(قنواتي|اشتراكاتي|القنوات|\/subs)$/i.test(text)) {
+    const kb = new InlineKeyboard()
+      .text('🔎 فحص القنوات هسه', 'subs:check')
+      .text('📥 استيراد قنواتي من يوتيوب', 'subs:import');
     if (!subscriptions.length) {
-      return ctx.reply('📭 لم تشترك في أي قناة بعد. اضغط زر (🔔 اشتراك) تحت أي فيديو أو أرسل رابط القناة.');
+      return ctx.reply('📭 ما عندك قنوات مضافة للإشعارات بعد.', { reply_markup: kb });
     }
     const list = subscriptions.map((s, i) => `${i + 1}. ${s.channelName}`).join('\n');
-    return ctx.reply(`📺 القنوات المشترك بها (${subscriptions.length}):\n\n${list}\n\nأرسل (فحص القنوات) للتحقق الآن، أو (الغاء اشتراك 1) للحذف.`);
+    return ctx.reply(`🔔 *قنواتك المشترك بيها (${subscriptions.length}):*\n\n${list}\n\n💡 للحذف اكتب: *الغاء اشتراك 1*`, {
+      parse_mode: 'Markdown',
+      reply_markup: kb
+    });
   }
 
   if (/^(فحص القنوات|تحديث القنوات)$/i.test(text)) {
-    if (!subscriptions.length) return ctx.reply('لا توجد قنوات مشترك بها حالياً.');
-    await ctx.reply('🔎 جاري فحص القنوات المشترك بها...');
-    await checkSubscriptionsForNewVideos(true);
-    return;
+    if (!subscriptions.length) return ctx.reply('ماكو قنوات مشترك بيها حالياً.');
+    await ctx.reply('🔎 جاي أفحص قنواتك...');
+    return checkSubscriptionsForNewVideos(true);
   }
 
   const unsubMatch = text.match(/^(?:الغاء اشتراك|إلغاء اشتراك|حذف قناة)\s+(.+)$/i);
@@ -1005,49 +1609,65 @@ bot.on('message:text', async (ctx) => {
       const idx = subscriptions.findIndex((s) => s.channelName.toLowerCase().includes(q.toLowerCase()));
       if (idx !== -1) removed = subscriptions.splice(idx, 1)[0];
     }
-    if (!removed) return ctx.reply('لم يتم العثور على هذه القناة في اشتراكاتك.');
+    if (!removed) return ctx.reply('ما لكيت هاي القناة باشتراكاتك.');
     writeJson(SUBS_FILE, subscriptions);
-    return ctx.reply(`🗑️ تم إلغاء الاشتراك من قناة: ${removed.channelName}`);
+    return ctx.reply(`🗑️ تم إلغاء الاشتراك من قناة: *${removed.channelName}*`, { parse_mode: 'Markdown' });
   }
 
-  const subLinkMatch = text.match(/^(?:اشتراك|اشترك)\s+(https?:\/\/[^\s]+)$/i);
-  if (subLinkMatch) {
-    const target = subLinkMatch[1].trim();
-    try {
-      const rawInfo = await runYtDlp([target, '--playlist-items', '1', '--dump-json', '--flat-playlist'], { timeoutMs: 25000 });
-      const info = JSON.parse(rawInfo.trim().split('\n')[0]);
-      const channelId = info.channel_id || info.playlist_channel_id || '';
-      const channelName = info.channel || info.uploader || 'قناة يوتيوب';
-      if (!channelId.startsWith('UC')) return ctx.reply('❌ تعذر تحديد معرّف القناة من هذا الرابط.');
-      if (subscriptions.some((s) => s.channelId === channelId)) {
-        return ctx.reply(`✅ أنت مشترك بالفعل في قناة (${channelName}).`);
-      }
-      await subscribeRealYouTubeAccount(channelId);
-      const rssVids = await fetchChannelRssVideos(channelId);
-      subscriptions.push({ channelId, channelName, lastVideoId: rssVids[0]?.id || '', addedAt: Date.now() });
-      writeJson(SUBS_FILE, subscriptions);
-      return ctx.reply(`🔔 تم الاشتراك وتفعيل إشعارات قناة: ${channelName}`);
-    } catch (_) {
-      return ctx.reply('❌ تعذر قراءة بيانات القناة من الرابط.');
+  const explicitSubMatch = text.match(/^(?:اريد\s+)?(?:اشترك|اشتراك|تابع)\s+(?:بـ\s*|بقناة\s+|بقناه\s+|في\s+قناة\s+|في\s+)?(.+)$/i);
+  if (explicitSubMatch) {
+    const channelTarget = explicitSubMatch[1].trim();
+    if (channelTarget) {
+      return subscribeToChannelQuery(chatId, channelTarget);
     }
   }
 
-  // اكتشاف أي رابط (YouTube, Kick, TikTok, Instagram, روابط مباشرة)
   const urlMatch = text.match(/(https?:\/\/[^\s]+)/i);
   if (urlMatch) {
     const cleanUrl = urlMatch[1].replace(/[)>\]"']+$/, '');
     const surroundingText = text.replace(urlMatch[1], ' ').trim();
+    const options = parseModifiers(surroundingText);
+
     const isDirectExtension = /\.(zip|rar|7z|apk|ipa|pdf|exe|dmg|iso|mp3|m4a|wav|aac|ogg|flac|mp4|mkv|avi|mov|webm|ts)(\?.*)?$/i.test(cleanUrl);
     const isKnownVideoSite = /(?:youtube\.com|youtu\.be|kick\.com|tiktok\.com|instagram\.com|facebook\.com|fb\.watch|twitter\.com|x\.com|vimeo\.com|dailymotion\.com|twitch\.tv|soundcloud\.com|t\.me)/i.test(cleanUrl);
 
     if (isDirectExtension && !isKnownVideoSite) {
-      const urlName = decodeURIComponent(path.basename(new URL(cleanUrl).pathname) || 'download.bin');
+      const urlName = decodeURIComponent(path.basename(new URL(cleanUrl).pathname) || 'file.bin');
       const tempFile = `/tmp/file_${Date.now()}_${urlName.replace(/[\\/:*?"<>|]/g, '_')}`;
-      const waitMsg = await ctx.reply(`📥 جاري سحب الملف المباشر (${urlName})...`);
+      const waitMsg = await ctx.reply(`📥 جاي أسحب الملف (${urlName})...`);
       try {
-        await downloadDirectFile(cleanUrl, tempFile);
-        await bot.api.sendDocument(chatId, new InputFile(tempFile, urlName));
+        const res = await fetch(cleanUrl, {
+          redirect: 'follow',
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+          signal: AbortSignal.timeout(1000 * 60 * 6)
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const cType = (res.headers.get('content-type') || '').toLowerCase();
+        if (cType.includes('text/html')) throw new Error('HTML_PAGE');
+
+        await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tempFile));
+        const sizeMB = fs.statSync(tempFile).size / (1024 * 1024);
+
+        if (sizeMB <= 48) {
+          await bot.api.sendDocument(chatId, new InputFile(tempFile, urlName), {
+            caption: `📦 ${urlName} (${sizeMB.toFixed(1)} MB)`
+          });
+        } else {
+          await execCmd('split', ['-b', '46M', '-d', '-a', '2', tempFile, `${tempFile}.part`], 60000);
+          const partFiles = fs.readdirSync('/tmp')
+            .filter((f) => f.startsWith(`${path.basename(tempFile)}.part`))
+            .sort()
+            .map((f) => `/tmp/${f}`);
+
+          for (let i = 0; i < partFiles.length; i++) {
+            await bot.api.sendDocument(chatId, new InputFile(partFiles[i], `${urlName}.part${i + 1}`), {
+              caption: `📦 ${urlName} — الجزء ${i + 1} من ${partFiles.length}`
+            });
+            cleanup(partFiles[i]);
+          }
+        }
         await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+        cleanup(tempFile);
         return;
       } catch (_) {
         cleanup(tempFile);
@@ -1055,40 +1675,98 @@ bot.on('message:text', async (ctx) => {
       }
     }
 
-    const options = parseModifiers(surroundingText);
-    await sendMediaToChat(chatId, cleanUrl, options, null);
-    return;
+    if (options.hasExplicitQuality || options.section || options.splitMode === 'split' || options.splitMode === 'full') {
+      return processMediaDownload(chatId, {
+        url: cleanUrl,
+        quality: options.quality,
+        splitMode: options.splitMode,
+        section: options.section,
+        sectionLabel: options.sectionLabel
+      });
+    }
+
+    const waitMsg = await bot.api.sendMessage(chatId, '🔎 جاي أفحص الرابط وأجهزلك خياراته...');
+    let linkTitle = '';
+    let linkDur = 0;
+    try {
+      const infoRaw = await runYtDlp([
+        cleanUrl,
+        '--dump-json',
+        '--skip-download'
+      ], {
+        cookieType: /youtube\.com|youtu\.be/i.test(cleanUrl) ? 'yt' : 'none',
+        extraArgs: ['--impersonate', 'chrome'],
+        timeoutMs: 20000
+      });
+      const info = JSON.parse(infoRaw.trim().split('\n')[0]);
+      linkTitle = info.title || '';
+      linkDur = info.duration || 0;
+    } catch (_) {}
+
+    await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+    const jobId = saveJob({ url: cleanUrl, title: linkTitle, duration: linkDur });
+    return sendOptionsMenu(chatId, {
+      title: linkTitle || cleanUrl,
+      duration: linkDur,
+      targetPrefix: 'j',
+      idRef: jobId,
+      showQualities: false
+    });
   }
 
-  // التوجيه الذكي عبر Gemini بين (سؤال عام) و (بحث يوتيوب)
+  const isExplicitSearch = /^(?:بحث|يوتيوب|دورلي|ابحث)\s+/i.test(text);
   const isExplicitAi = /^(?:ذكاء|سؤال|اسأل|ai)\s+/i.test(text);
-  const isExplicitYt = /^(?:بحث|يوتيوب|فيديو|اغنية|أغنية|حلقة|مقطع)\s+/i.test(text);
 
   if (isExplicitAi) {
     const q = text.replace(/^(?:ذكاء|سؤال|اسأل|ai)\s+/i, '').trim();
-    const aiReply = await askGemini(`أجب المستخدم بوضوح واختصار عملي باللغة العربية:\n${q}`, { timeoutMs: 20000 });
-    return ctx.reply(aiReply || '❌ تعذر الاتصال بالذكاء الاصطناعي حالياً.');
+    const waitMsg = await ctx.reply('🧠 ...');
+    const aiReply = await askGemini(
+      `أجب المستخدم باللهجة العراقية الواضحة والعملية (أو بالإنجليزية للكود والدراسة):\n${q}`,
+      { model: 'gemini-2.5-pro', timeoutMs: 30000 }
+    );
+    await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+    return ctx.reply(aiReply || '❌ ما كدرت أتصل بالذكاء الاصطناعي هسه.');
   }
 
-  if (!isExplicitYt && process.env.GEMINI_API_KEY) {
+  if (!isExplicitSearch && process.env.GEMINI_API_KEY) {
     const routerRaw = await askGemini(
-      `صنّف رسالة المستخدم التالية في تليكرام وأرجع JSON فقط:\n` +
-      `{"type":"chat"|"search","reply":string,"query":string}\n` +
-      `القواعد:\n` +
-      `- إذا كانت الرسالة سؤالاً عاماً، طلب كتابة، ترجمة، برمجة، معلومة، أو دردشة: اجعل type="chat" واكتب الإجابة الكاملة باللغة العربية في "reply".\n` +
-      `- إذا كانت الرسالة اسم فنان، أغنية، مسلسل، فيلم، قناة، أو بحث عن فيديو: اجعل type="search" واكتب عبارة البحث في "query".\n` +
+      `أنت العقل المدبر لبوت تليكرام عراقي ذكي. حلل رسالة المستخدم التالية بدقة متناهية وأرجع JSON فقط:\n` +
+      `{"intent":"chat"|"subscribe"|"reels"|"feed"|"search","reply":string,"clean_target":string}\n\n` +
+      `قواعد التصنيف الصارمة:\n` +
+      `1. "subscribe": إذا أراد المستخدم الاشتراك بقناة يوتيوب (مثل: "اشترك بقناة المنتقم"، "اريد اشترك بالملواني"، "تابع قناة فلان"). ضع في "clean_target" اسم القناة الصافي فقط بدون كلمة "اشتراك" أو "قناة" (مثلاً: "المنتقم").\n` +
+      `2. "chat": إذا كانت الرسالة تحية، كلام عابر، كلمة مفردة غير مفهومة كبحث (مثل "نحب"، "شلونك"، "هلو")، سؤال عام، دراسة، برمجة، ترجمة، أو طلب نصي. اكتب رداً ذكياً ولطيفاً باللهجة العراقية في "reply".\n` +
+      `3. "reels": إذا طلب تصفح ريلز أو شورتس أو مقاطع قصيرة.\n` +
+      `4. "feed": إذا طلب مقترحات يوتيوب أو تصفح الصفحة الرئيسية.\n` +
+      `5. "search": فقط إذا كان يبحث عن أغنية، فنان، حلقة مسلسل، فيلم، مقطع يوتيوب، أو محتوى للمشاهدة. ضع في "clean_target" كلمات البحث الصافية فقط.\n\n` +
       `رسالة المستخدم: "${text}"`,
-      { jsonMode: true, timeoutMs: 12000 }
+      { model: 'gemini-2.5-flash', jsonMode: true, timeoutMs: 12000 }
     );
 
     if (routerRaw) {
       try {
         const decision = JSON.parse(routerRaw);
-        if (decision.type === 'chat' && decision.reply) {
+        if (decision.intent === 'subscribe' && decision.clean_target) {
+          return subscribeToChannelQuery(chatId, decision.clean_target);
+        }
+        if (decision.intent === 'chat' && decision.reply) {
           return ctx.reply(decision.reply);
         }
-        if (decision.type === 'search' && decision.query) {
-          return executeSearch(chatId, decision.query);
+        if (decision.intent === 'reels') {
+          const kb = new InlineKeyboard()
+            .text('▶️ يوتيوب Shorts', 'reel_start:yt')
+            .text('🎵 تيك توك Reels', 'reel_start:tt');
+          return ctx.reply('🎬 اختار المنصة اللي تريد تكلّب بيها:', { reply_markup: kb });
+        }
+        if (decision.intent === 'feed') {
+          const waitMsg = await ctx.reply('📺 جاي أجهزلك مقترحات يوتيوب...');
+          const feedItems = await buildYouTubeRecommendations();
+          await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+          searchCache = { results: feedItems, page: 0, query: 'مقترحات يوتيوب', mode: 'feed', fetchCount: 15 };
+          writeJson(CACHE_FILE, searchCache);
+          return showVideoCardsPage(chatId, 0);
+        }
+        if (decision.intent === 'search' && decision.clean_target) {
+          return executeSearch(chatId, decision.clean_target);
         }
       } catch (_) {}
     }
@@ -1101,5 +1779,5 @@ setTimeout(() => checkSubscriptionsForNewVideos(false), 30000);
 setInterval(() => checkSubscriptionsForNewVideos(false), 10 * 60 * 1000);
 
 bot.start({
-  onStart: () => console.log('Telegram Bot started and listening 24/7!')
+  onStart: () => console.log('Iraqi Telegram Media & AI Bot (Pro) is online 24/7!')
 });
