@@ -105,7 +105,6 @@ const HAS_TT_COOKIES = fs.existsSync('/tmp/tt_cookies.txt');
 
 const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-// تحويل ملف الكوكيز بصيغة Netscape إلى صيغة متصفح Chromium (Playwright)
 function parseNetscapeCookiesForBrowser(filePath) {
   if (!fs.existsSync(filePath)) return [];
   const lines = fs.readFileSync(filePath, 'utf8').split('\n');
@@ -199,16 +198,27 @@ function runYtDlp(args, { cookieType = 'yt', extraArgs = [], timeoutMs = 1000 * 
   return execCmd('yt-dlp', [...BASE_YTDLP_ARGS, ...cookieArgs, ...extraArgs, ...args], timeoutMs);
 }
 
-async function askGemini(prompt, { model = 'gemini-2.5-flash', jsonMode = false, timeoutMs = 20000 } = {}) {
+async function askGemini(prompt, { model = 'gemini-2.5-flash', jsonMode = false, timeoutMs = 25000, inlineFile = null } = {}) {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return null;
+
+  const parts = [];
+  if (inlineFile && inlineFile.base64 && inlineFile.mimeType) {
+    parts.push({
+      inlineData: {
+        mimeType: inlineFile.mimeType,
+        data: inlineFile.base64
+      }
+    });
+  }
+  parts.push({ text: prompt });
 
   const callModel = async (targetModel) => {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const body = {
-      contents: [{ parts: [{ text: prompt }] }],
+      contents: [{ parts }],
       generationConfig: {
-        temperature: 0.35,
+        temperature: 0.25,
         ...(jsonMode ? { responseMimeType: 'application/json' } : {})
       }
     };
@@ -328,6 +338,417 @@ function formatUploadDateExact(v) {
   else rel = years === 1 ? 'قبل سنة' : years === 2 ? 'قبل سنتين' : `قبل ${years} سنوات`;
 
   return `${rel} (${exactStr})`;
+}
+
+// =========================================================================
+// 1. محلل وساحب أي ملف مباشر أو رابط تحميل من أي موقع بالعالم
+// =========================================================================
+function extractFilenameFromHeaders(res, fallbackUrl) {
+  const disp = res.headers.get('content-disposition') || '';
+  let fileName = '';
+
+  const utfMatch = disp.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utfMatch) {
+    try { fileName = decodeURIComponent(utfMatch[1].trim()); } catch (_) {}
+  }
+  if (!fileName) {
+    const stdMatch = disp.match(/filename="?([^";]+)"?/i);
+    if (stdMatch) {
+      try { fileName = decodeURIComponent(stdMatch[1].trim()); } catch (_) { fileName = stdMatch[1].trim(); }
+    }
+  }
+  if (!fileName) {
+    try {
+      const parsedUrl = new URL(res.url || fallbackUrl);
+      const base = decodeURIComponent(path.basename(parsedUrl.pathname) || '');
+      if (base && base !== 'download' && base !== 'file') fileName = base;
+    } catch (_) {}
+  }
+
+  fileName = (fileName || 'downloaded_file').replace(/[\\/:*?"<>|]/g, '_');
+
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (!path.extname(fileName)) {
+    if (ct.includes('android.package-archive') || ct.includes('vnd.android')) fileName += '.apk';
+    else if (ct.includes('zip')) fileName += '.zip';
+    else if (ct.includes('pdf')) fileName += '.pdf';
+    else if (ct.includes('rar')) fileName += '.rar';
+    else if (ct.includes('7z')) fileName += '.7z';
+    else if (ct.includes('msword') || ct.includes('wordprocessingml')) fileName += '.docx';
+    else if (ct.includes('presentationml')) fileName += '.pptx';
+    else if (ct.includes('spreadsheetml')) fileName += '.xlsx';
+    else if (ct.includes('octet-stream')) fileName += '.bin';
+    else if (ct.includes('mp4')) fileName += '.mp4';
+    else if (ct.includes('mpeg') || ct.includes('mp3')) fileName += '.mp3';
+  }
+
+  return fileName;
+}
+
+async function sendLocalFileToTelegram(chatId, tempFile, fileName, waitMsgId = null) {
+  const sizeMB = fs.statSync(tempFile).size / (1024 * 1024);
+  if (sizeMB <= 48) {
+    await bot.api.sendDocument(chatId, new InputFile(tempFile, fileName), {
+      caption: `📦 *${fileName}*\n💾 الحجم: ${sizeMB.toFixed(2)} MB`,
+      parse_mode: 'Markdown'
+    });
+  } else {
+    await execCmd('split', ['-b', '46M', '-d', '-a', '2', tempFile, `${tempFile}.part`], 60000);
+    const partFiles = fs.readdirSync('/tmp')
+      .filter((f) => f.startsWith(`${path.basename(tempFile)}.part`))
+      .sort()
+      .map((f) => `/tmp/${f}`);
+
+    for (let i = 0; i < partFiles.length; i++) {
+      await bot.api.sendDocument(chatId, new InputFile(partFiles[i], `${fileName}.part${i + 1}`), {
+        caption: `📦 *${fileName}* — الجزء ${i + 1} من ${partFiles.length}`,
+        parse_mode: 'Markdown'
+      });
+      cleanup(partFiles[i]);
+    }
+  }
+  if (waitMsgId) await bot.api.deleteMessage(chatId, waitMsgId).catch(() => {});
+}
+
+async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl) {
+  let targetUrl = rawUrl.trim();
+
+  // تطبيع روابط Pixeldrain (سواء /u/ أو /api/file/)
+  const pdUserMatch = targetUrl.match(/^https?:\/\/pixeldrain\.com\/u\/([a-zA-Z0-9_-]+)/i);
+  if (pdUserMatch) {
+    targetUrl = `https://pixeldrain.com/api/file/${pdUserMatch[1]}?download`;
+  }
+
+  // تطبيع روابط Google Drive المباشرة
+  const gdriveMatch = targetUrl.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i);
+  if (gdriveMatch) {
+    targetUrl = `https://drive.usercontent.google.com/download?id=${gdriveMatch[1]}&export=download&confirm=t`;
+  }
+
+  const isKnownStreamingPlatform = /(?:youtube\.com|youtu\.be|kick\.com|tiktok\.com|instagram\.com|facebook\.com|fb\.watch|twitter\.com|x\.com|vimeo\.com|dailymotion\.com|twitch\.tv|soundcloud\.com)/i.test(targetUrl);
+  const hasExplicitFileExt = /\.(zip|rar|7z|apk|xapk|ipa|pdf|doc|docx|ppt|pptx|xls|xlsx|txt|csv|json|exe|msi|dmg|iso|deb|rpm|tar|gz|bin|img|mp3|m4a|wav|aac|ogg|flac|mp4|mkv|avi|mov|webm|ts)(\?.*)?$/i.test(targetUrl);
+
+  if (isKnownStreamingPlatform && !hasExplicitFileExt) return false;
+
+  // المحاولة 1: السحب المباشر عبر HTTP Fetch بدون Referer مرفوض
+  try {
+    const res = await fetch(targetUrl, {
+      redirect: 'follow',
+      headers: {
+        'User-Agent': CHROME_UA,
+        'Accept': '*/*'
+      },
+      signal: AbortSignal.timeout(25000)
+    });
+
+    if (res.ok && res.body) {
+      const cType = (res.headers.get('content-type') || '').toLowerCase();
+      const cDisp = (res.headers.get('content-disposition') || '').toLowerCase();
+      const isHtmlPage = cType.includes('text/html') && !cDisp.includes('attachment') && !cDisp.includes('filename=');
+
+      if (!isHtmlPage) {
+        const fileName = extractFilenameFromHeaders(res, targetUrl);
+        const tempFile = `/tmp/dl_${Date.now()}_${fileName}`;
+        const waitMsg = await bot.api.sendMessage(chatId, `📥 جاي أحلّل وأسحب الملف:\n*${fileName}* ...`, { parse_mode: 'Markdown' });
+
+        try {
+          await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tempFile));
+          await sendLocalFileToTelegram(chatId, tempFile, fileName, waitMsg.message_id);
+          cleanup(tempFile);
+          return true;
+        } catch (dlErr) {
+          cleanup(tempFile);
+          await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+          throw dlErr;
+        }
+      } else {
+        // إذا رجعت صفحة HTML (مثل MediaFire أو صفحات تحميل غير مباشرة)، نقرأها لاستخراج رابط الملف المباشر
+        const htmlText = await res.text().catch(() => '');
+        const directLinkMatch =
+          htmlText.match(/href="(https?:\/\/download\d*\.mediafire\.com\/[^"]+)"/i) ||
+          htmlText.match(/href="(https?:\/\/[^"]+\.(?:apk|zip|rar|7z|pdf|ipa|exe|mp4|mp3)[^"]*)"/i);
+
+        if (directLinkMatch && directLinkMatch[1]) {
+          return tryAnalyzeAndDownloadAnyFile(chatId, directLinkMatch[1]);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[FETCH_FILE_ERR]', err.message);
+  }
+
+  // المحاولة 2: إذا كان الرابط محمي أو يتطلب متصفح Chromium لبدء التحميل التلقائي
+  if (hasExplicitFileExt || /pixeldrain\.com|mediafire\.com|mega\.nz|dropbox\.com|sourceforge\.net|github\.com\/.*\/releases/i.test(targetUrl)) {
+    let context = null;
+    const waitMsg = await bot.api.sendMessage(chatId, '🌐 جاي أفتح الرابط بالمتصفح لسحب الملف...');
+    try {
+      const browser = await getPlaywrightBrowser();
+      context = await browser.newContext({ userAgent: CHROME_UA, acceptDownloads: true });
+      const page = await context.newPage();
+
+      const downloadPromise = page.waitForEvent('download', { timeout: 25000 }).catch(() => null);
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
+
+      let download = await downloadPromise;
+      if (!download) {
+        // محاولة الضغط على زر التحميل إن وجد بالصفحة
+        const btn = page.locator('a[download], a[href*="download"], button:has-text("Download"), a:has-text("Download")').first();
+        if (await btn.count().catch(() => 0)) {
+          const dl2 = page.waitForEvent('download', { timeout: 20000 }).catch(() => null);
+          await btn.click().catch(() => {});
+          download = await dl2;
+        }
+      }
+
+      if (download) {
+        const suggestedName = (download.suggestedFilename() || 'downloaded_file').replace(/[\\/:*?"<>|]/g, '_');
+        const tempFile = `/tmp/br_${Date.now()}_${suggestedName}`;
+        await download.saveAs(tempFile);
+        await sendLocalFileToTelegram(chatId, tempFile, suggestedName, waitMsg.message_id);
+        cleanup(tempFile);
+        return true;
+      }
+    } catch (brErr) {
+      console.error('[BROWSER_FILE_ERR]', brErr.message);
+    } finally {
+      await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+      if (context) await context.close().catch(() => {});
+    }
+  }
+
+  return false;
+}
+
+// =========================================================================
+// 2. نظام ترجمة الملازم والملفات الذكي (مباشر + مختلط) وإخراج PDF
+// =========================================================================
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function detectIsArabic(text) {
+  const arChars = (text.match(/[\u0600-\u06FF]/g) || []).length;
+  const enChars = (text.match(/[a-zA-Z]/g) || []).length;
+  return arChars >= enChars;
+}
+
+async function generateFormattedPdfFromSections(sections, { mode, targetLang, docTitle, outPdfPath }) {
+  const blocksHtml = sections.map((sec, idx) => {
+    const heading = sec.heading ? `<div class="sec-title">${escapeHtml(sec.heading)}</div>` : '';
+    const origDir = detectIsArabic(sec.original) ? 'rtl' : 'ltr';
+    const transDir = detectIsArabic(sec.translated) ? 'rtl' : 'ltr';
+
+    if (mode === 'bilingual') {
+      return `
+        <div class="card">
+          ${heading}
+          <div class="orig-box" dir="${origDir}">${escapeHtml(sec.original).replace(/\n/g, '<br>')}</div>
+          <div class="trans-box" dir="${transDir}">${escapeHtml(sec.translated).replace(/\n/g, '<br>')}</div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="card">
+        ${heading}
+        <div class="single-box" dir="${transDir}">${escapeHtml(sec.translated).replace(/\n/g, '<br>')}</div>
+      </div>
+    `;
+  }).join('\n');
+
+  const subtitleLabel =
+    mode === 'bilingual'
+      ? 'الترجمة المختلطة (النص الأصلي مع الترجمة أسفله)'
+      : mode === 'summary'
+        ? `الملخص المترجم (${targetLang === 'ar' ? 'العربية' : 'English'})`
+        : `الترجمة الكاملة (${targetLang === 'ar' ? 'العربية' : 'English'})`;
+
+  const htmlContent = `<!DOCTYPE html>
+<html lang="ar">
+<head>
+<meta charset="UTF-8">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700&display=swap');
+  * { box-sizing: border-box; }
+  body {
+    font-family: 'Tajawal', 'DejaVu Sans', Arial, sans-serif;
+    margin: 0;
+    padding: 24px 28px;
+    color: #111827;
+    background: #ffffff;
+    line-height: 1.75;
+    font-size: 14.5px;
+  }
+  .header {
+    border-bottom: 3px solid #1e3a8a;
+    padding-bottom: 12px;
+    margin-bottom: 20px;
+    text-align: center;
+  }
+  .header h1 {
+    margin: 0 0 6px 0;
+    font-size: 20px;
+    color: #1e3a8a;
+  }
+  .header p {
+    margin: 0;
+    font-size: 13px;
+    color: #4b5563;
+  }
+  .card {
+    margin-bottom: 16px;
+    padding: 12px 14px;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    page-break-inside: avoid;
+    background: #fafafa;
+  }
+  .sec-title {
+    font-weight: 700;
+    font-size: 15.5px;
+    color: #0f172a;
+    margin-bottom: 8px;
+    border-bottom: 1px dashed #cbd5e1;
+    padding-bottom: 4px;
+  }
+  .orig-box {
+    color: #1f2937;
+    font-weight: 500;
+    padding-bottom: 8px;
+    margin-bottom: 8px;
+    border-bottom: 1px solid #dbeafe;
+  }
+  .trans-box {
+    color: #1e40af;
+    background: #eff6ff;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border-right: 3px solid #2563eb;
+  }
+  .single-box {
+    color: #111827;
+  }
+</style>
+</head>
+<body>
+  <div class="header">
+    <h1>${escapeHtml(docTitle)}</h1>
+    <p>${escapeHtml(subtitleLabel)}</p>
+  </div>
+  ${blocksHtml}
+</body>
+</html>`;
+
+  const browser = await getPlaywrightBrowser();
+  const page = await browser.newPage();
+  try {
+    await page.setContent(htmlContent, { waitUntil: 'networkidle', timeout: 25000 }).catch(() => {});
+    await page.pdf({
+      path: outPdfPath,
+      format: 'A4',
+      printBackground: true,
+      margin: { top: '16mm', bottom: '16mm', left: '14mm', right: '14mm' }
+    });
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
+async function processDocumentTranslationJob(chatId, docJob, { mode, targetLang }) {
+  const waitMsg = await bot.api.sendMessage(
+    chatId,
+    '⏳ جاي أقرأ الملزمة وأترجمها بدقة عالية وأولّد ملف PDF منسق، انتظر لحظات...'
+  );
+
+  const outPdfPath = `/tmp/translated_${Date.now()}.pdf`;
+  try {
+    const fileBuf = fs.readFileSync(docJob.localPath);
+    const base64Data = fileBuf.toString('base64');
+
+    const langInstruction =
+      targetLang === 'en'
+        ? 'Translate into clear, accurate academic English.'
+        : 'ترجم إلى اللغة العربية الأكاديمية الفصيحة والواضحة مع الحفاظ على المصطلحات العلمية الدقيقة.';
+
+    const modeInstruction =
+      mode === 'summary'
+        ? `لخّص أهم الأفكار والتعاريف والقوانين والنقاط الجوهرية في هذا المستند بشكل منظم ومرتب، ثم قدّم الترجمة (${langInstruction}).`
+        : mode === 'bilingual'
+          ? `قسّم محتوى المستند إلى فقرات أو مقاطع متسلسلة منطقياً. لكل مقطع ضع النص الأصلي باللغة الأم كما هو تماماً في حقل "original"، وضع ترجمته الدقيقة والمطابقة له في حقل "translated" (${langInstruction}). لا تحذف أي فقرة.`
+          : `استخرج كل محتوى المستند بالكامل فقرة بفقرة وترجمه ترجمة دقيقة وشاملة (${langInstruction}).`;
+
+    const prompt =
+      `أنت مترجم أكاديمي محترف متخصص في ترجمة الملازم الجامعية والكتب العلمية.\n` +
+      `${modeInstruction}\n\n` +
+      `أرجع النتيجة بصيغة JSON فقط بهذا الهيكل الصارم بدون أي نص إضافي:\n` +
+      `{"title":"عنوان مناسب للملف","sections":[{"heading":"عنوان فرعي إن وجد أو فارغ","original":"النص الأصلي باللغة الأم","translated":"النص المترجم"}]}`;
+
+    const aiJsonRaw = await askGemini(prompt, {
+      model: 'gemini-2.5-pro',
+      jsonMode: true,
+      timeoutMs: 90000,
+      inlineFile: {
+        base64: base64Data,
+        mimeType: docJob.mimeType
+      }
+    });
+
+    if (!aiJsonRaw) {
+      throw new Error('لم يصل رد من نموذج الترجمة، تأكد أن حجم الملزمة أقل من 20MB.');
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(aiJsonRaw);
+    } catch (_) {
+      const cleaned = aiJsonRaw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+      parsed = JSON.parse(cleaned);
+    }
+
+    const sections = Array.isArray(parsed?.sections) ? parsed.sections : [];
+    if (!sections.length) {
+      throw new Error('تعذر استخراج النصوص من هذه الملزمة.');
+    }
+
+    const docTitle = parsed.title || docJob.fileName || 'الملف المترجم';
+    await generateFormattedPdfFromSections(sections, {
+      mode,
+      targetLang,
+      docTitle,
+      outPdfPath
+    });
+
+    const suffix =
+      mode === 'bilingual'
+        ? 'مختلط_اصلي_ومترجم'
+        : mode === 'summary'
+          ? `ملخص_${targetLang === 'ar' ? 'عربي' : 'انكليزي'}`
+          : `مترجم_${targetLang === 'ar' ? 'عربي' : 'انكليزي'}`;
+
+    const cleanBase = path.parse(docJob.fileName || 'document').name.replace(/[\\/:*?"<>|]/g, '_');
+    const finalPdfName = `${cleanBase}_${suffix}.pdf`;
+
+    await bot.api.sendDocument(chatId, new InputFile(outPdfPath, finalPdfName), {
+      caption:
+        `✅ *تمت ترجمة الملزمة وتجهيز ملف PDF بنجاح!*\n` +
+        `📄 الملف: *${finalPdfName}*\n` +
+        `📑 عدد المقاطع: ${sections.length}`,
+      parse_mode: 'Markdown'
+    });
+  } catch (err) {
+    console.error('[DOC_TRANS_ERR]', err.message);
+    await bot.api.sendMessage(
+      chatId,
+      `❌ صار خلل أثناء ترجمة الملف:\n${err.message.slice(0, 220)}\n\n💡 تأكد أن الملف بصيغة PDF أو صورة واضحة وحجمه أقل من 20 ميجابايت.`
+    );
+  } finally {
+    await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+    cleanup(outPdfPath);
+  }
 }
 
 async function getVideoDurationSec(filePath) {
@@ -685,9 +1106,6 @@ async function buildYouTubeRecommendations() {
   return collected.slice(0, 15);
 }
 
-// =========================================================================
-// 1. سحب يوتيوب Shorts الحقيقي بالتسلسل (بدون بحث نهائياً + يقبل الطول والعرض)
-// =========================================================================
 async function fetchYouTubeRealShortsSequence(seenSet) {
   const results = [];
   const added = new Set();
@@ -705,7 +1123,6 @@ async function fetchYouTubeRealShortsSequence(seenSet) {
     });
   };
 
-  // أ) سحب التسلسل الرسمي مباشرة من https://www.youtube.com/shorts مع Referer وكوكيز الحساب
   try {
     const cookieHeader = HAS_YT_COOKIES ? buildCookieHeader('/tmp/cookies.txt', 'youtube.com') : '';
     const res = await fetch('https://www.youtube.com/shorts', {
@@ -730,7 +1147,6 @@ async function fetchYouTubeRealShortsSequence(seenSet) {
       pushShort(m[1]);
     }
 
-    // استدعاء واجهة التمرير المتتالي للشورتس (reel_watch_sequence) كما يفعل تطبيق يوتيوب
     const firstParams = seqMatches[0]?.[2];
     if (apiKeyMatch && firstParams) {
       const seqRes = await fetch(`https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence?key=${apiKeyMatch[1]}&prettyPrint=false`, {
@@ -773,7 +1189,6 @@ async function fetchYouTubeRealShortsSequence(seenSet) {
     console.error('[YT_SHORTS_SEQ_ERR]', err.message);
   }
 
-  // ب) إذا احتجنا المزيد، نفتح /shorts داخل متصفح Chromium حقيقي ونمرر للأسفل (ArrowDown)
   if (results.length < 5) {
     let context = null;
     try {
@@ -809,7 +1224,6 @@ async function fetchYouTubeRealShortsSequence(seenSet) {
     }
   }
 
-  // ج) مصدر إضافي: تبويب /shorts الرسمي للقنوات المشترك بها (بدون بحث)
   if (results.length < 4 && subscriptions.length > 0) {
     for (const sub of subscriptions.slice(0, 3)) {
       try {
@@ -828,9 +1242,6 @@ async function fetchYouTubeRealShortsSequence(seenSet) {
   return results;
 }
 
-// =========================================================================
-// 2. سحب تيك توك For You الطبيعي عبر متصفح Chromium حقيقي + كوكيز الحساب + Referer
-// =========================================================================
 async function fetchTikTokForYouFeed(seenSet) {
   const results = [];
   const added = new Set();
@@ -872,7 +1283,6 @@ async function fetchTikTokForYouFeed(seenSet) {
 
     const page = await context.newPage();
 
-    // اعتراض استجابات الـ API الحقيقية لصفحة For You / Explore
     page.on('response', async (response) => {
       try {
         const rUrl = response.url();
@@ -890,18 +1300,15 @@ async function fetchTikTokForYouFeed(seenSet) {
       } catch (_) {}
     });
 
-    // فتح صفحة For You مباشرة (وإذا لم يتوفر كوكيز، نفتح صفحة Explore)
     const targetFeed = HAS_TT_COOKIES ? 'https://www.tiktok.com/foryou' : 'https://www.tiktok.com/explore';
     await page.goto(targetFeed, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.waitForTimeout(3500);
 
-    // تمرير الصفحة لأسفل لتحميل دفعات فيديوهات جديدة طبيعياً مثل التطبيق
     for (let i = 0; i < 4; i++) {
       await page.mouse.wheel(0, 1400);
       await page.keyboard.press('ArrowDown').catch(() => {});
       await page.waitForTimeout(1800);
 
-      // استخراج أي روابط فيديوهات ظاهرة بالصفحة كدعم إضافي
       const domLinks = await page.evaluate(() => {
         const anchors = Array.from(document.querySelectorAll('a[href*="/video/"]'));
         return anchors.map((a) => ({
@@ -945,7 +1352,6 @@ async function refillReelsQueue(platform) {
   }
 }
 
-// تحميل فيديو تيك توك عبر yt-dlp مع Referer، وإذا تعذر يتم سحبه عبر متصفح Chromium بالكوكيز
 async function downloadTikTokReelFile(item, outFile) {
   try {
     await runYtDlp([
@@ -963,7 +1369,6 @@ async function downloadTikTokReelFile(item, outFile) {
     if (fs.existsSync(outFile) && fs.statSync(outFile).size > 15000) return true;
   } catch (_) {}
 
-  // خطة بديلة: سحب الفيديو مباشرة من داخل متصفح Chromium بالكوكيز والـ Referer
   let context = null;
   try {
     const browser = await getPlaywrightBrowser();
@@ -1037,7 +1442,9 @@ function getMainMenuKeyboard() {
     .text('🔔 اشتراكاتي', 'menu:subs')
     .text('💬 دردشة جمناي', 'menu:chat')
     .row()
-    .text('📜 الأوامر والمساعدة', 'menu:help')
+    .text('📄 ترجمة الملازم PDF', 'menu:translate_help')
+    .text('📜 الأوامر', 'menu:help')
+    .row()
     .text('🟢 فحص البوت', 'menu:ping');
 }
 
@@ -1560,6 +1967,79 @@ async function subscribeToChannelQuery(chatId, target) {
   await bot.api.sendMessage(chatId, `🔔 *تم الاشتراك بنجاح!*\n📺 القناة: *${channelName}*\n${note}`, { parse_mode: 'Markdown' });
 }
 
+// =========================================================================
+// استقبال الملفات والملازم والصور المرسلة أو المحوّلة للبوت لترجمتها إلى PDF
+// =========================================================================
+async function handleUploadedDocumentOrPhoto(ctx, { fileId, fileName, mimeType }) {
+  const chatId = ctx.chat.id;
+  if (!process.env.GEMINI_API_KEY) {
+    return ctx.reply('⚠️ مفتاح الذكاء الاصطناعي (GEMINI_API_KEY) غير مضاف لتشغيل ترجمة الملفات.');
+  }
+
+  const waitMsg = await ctx.reply(`📥 استلمت الملف (*${fileName}*)، جاي أجهز خيارات الترجمة...`, { parse_mode: 'Markdown' });
+  try {
+    const tgFile = await ctx.api.getFile(fileId);
+    const fileUrl = `https://api.telegram.org/file/bot${BOT_TOKEN}/${tgFile.file_path}`;
+    const res = await fetch(fileUrl, { signal: AbortSignal.timeout(30000) });
+    if (!res.ok) throw new Error('فشل تنزيل الملف من تليكرام');
+
+    const localPath = `/tmp/src_${Date.now()}_${fileName.replace(/[\\/:*?"<>|]/g, '_')}`;
+    await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(localPath));
+
+    const docJobId = saveJob({
+      type: 'doc_translate',
+      localPath,
+      fileName,
+      mimeType
+    });
+
+    await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+
+    const kb = new InlineKeyboard()
+      .text('🇮🇶 ترجمة مباشرة (عربي فقط)', `doctr:${docJobId}:direct:ar`)
+      .row()
+      .text('🇬🇧 ترجمة مباشرة (إنكليزي فقط)', `doctr:${docJobId}:direct:en`)
+      .row()
+      .text('🔀 ترجمة مختلطة (الأصلي + ترجمته تحته)', `doctr:${docJobId}:bilingual:ar`)
+      .row()
+      .text('📝 ملخص مترجم (عربي)', `doctr:${docJobId}:summary:ar`)
+      .text('📝 ملخص (مختلط)', `doctr:${docJobId}:bilingual:ar`);
+
+    return ctx.reply(
+      `📄 *تم استلام الملزمة جاهزة للترجمة إلى PDF:*\n` +
+      `📌 الاسم: *${fileName}*\n\n` +
+      `👇 اختار نوع الترجمة اللي تريدها وراح أرجعها إلك كملف PDF منسق:`,
+      { parse_mode: 'Markdown', reply_markup: kb }
+    );
+  } catch (err) {
+    await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+    return ctx.reply(`❌ تعذر استلام الملف: ${err.message}`);
+  }
+}
+
+bot.on('message:document', async (ctx) => {
+  const doc = ctx.message.document;
+  if (!doc) return;
+  const fileName = doc.file_name || 'document.pdf';
+  const mimeType = doc.mime_type || 'application/pdf';
+  return handleUploadedDocumentOrPhoto(ctx, {
+    fileId: doc.file_id,
+    fileName,
+    mimeType
+  });
+});
+
+bot.on('message:photo', async (ctx) => {
+  const photos = ctx.message.photo || [];
+  if (!photos.length) return;
+  const bestPhoto = photos[photos.length - 1];
+  return handleUploadedDocumentOrPhoto(ctx, {
+    fileId: bestPhoto.file_id,
+    fileName: `lecture_page_${Date.now()}.jpg`,
+    mimeType: 'image/jpeg'
+  });
+});
+
 bot.on('callback_query:data', async (ctx) => {
   const data = ctx.callbackQuery.data || '';
   const chatId = ctx.chat?.id;
@@ -1573,6 +2053,28 @@ bot.on('callback_query:data', async (ctx) => {
       parse_mode: 'Markdown',
       reply_markup: getMainMenuKeyboard()
     });
+  }
+
+  if (data === 'menu:translate_help') {
+    return bot.api.sendMessage(
+      chatId,
+      `📄 *ميزة ترجمة الملازم والملفات الذكية (PDF):*\n\n` +
+      `فقط **ارفع أو حوّل (Forward)** أي ملزمة PDF أو صورة صفحة محاضرة هنا بالمحادثة، وراح تطلعلك خيارات فورية:\n` +
+      `1️⃣ *ترجمة مباشرة (عربي أو إنكليزي فقط):* تترجم الملف بالكامل وتطلعه PDF مرتب.\n` +
+      `2️⃣ *ترجمة مختلطة (الأصلي + ترجمته تحته):* تخلي كل مقطع باللغة الأم وتحته مباشرة ترجمته داخل ملف PDF واضح ومريح للدراسة.\n` +
+      `3️⃣ *ملخص مترجم:* يستخرج الزبدة والتعاريف والقوانين ويترجمها إلك بملف PDF.`,
+      { parse_mode: 'Markdown', reply_markup: new InlineKeyboard().text('🏠 رجوع للرئيسية', 'menu:home') }
+    );
+  }
+
+  if (data.startsWith('doctr:')) {
+    const [, docJobId, mode, targetLang] = data.split(':');
+    const docJob = jobsStore[docJobId];
+    if (!docJob || !docJob.localPath || !fs.existsSync(docJob.localPath)) {
+      return bot.api.sendMessage(chatId, '⚠️ انتهت صلاحية هذا الملف المؤقت، ارفع الملزمة أو حوّلها مرة ثانية.');
+    }
+    try { await ctx.deleteMessage(); } catch (_) {}
+    return processDocumentTranslationJob(chatId, docJob, { mode, targetLang });
   }
 
   if (data === 'menu:reels') {
@@ -1677,20 +2179,16 @@ bot.on('callback_query:data', async (ctx) => {
   if (data === 'menu:help') {
     const helpText =
       `📜 *قائمة الأوامر والاختصارات السريعة:*\n\n` +
-      `🎬 *التصفح والريلز:*\n` +
-      `• *ريلز* أو *شورتس* ⬅️ تقليب شورتس يوتيوب وتيك توك For You بلا نهاية\n` +
-      `• *مقترحات* أو *الرئيسية* ⬅️ مقترحات يوتيوب على ذوقك\n\n` +
-      `🔍 *البحث والاشتراك:*\n` +
-      `• اكتب اسم أي أغنية، حلقة، أو فيديو للبحث فوراً\n` +
-      `• *اشترك بقناة [الاسم]* ⬅️ اشتراك حقيقي وتفعيل الإشعارات\n` +
-      `• *قنواتي* / *فحص القنوات* / *الغاء اشتراك 1*\n\n` +
-      `🔗 *الروابط والقص الزمني (يوتيوب، Kick، تيك توك، ملفات):*\n` +
-      `• الصق أي رابط لتطلعلك قائمة الخيارات، أو اكتب وياه:\n` +
-      `• *اول 3 ساعات [الرابط]* ⬅️ يسحب أول 3 ساعات فقط\n` +
-      `• *من ساعة 2 الى 4 [الرابط]* ⬅️ يسحب فترة محددة\n` +
-      `• *720 [الرابط]* أو *1080 كامل [الرابط]* ⬅️ تحميل بالدقة اللي تريدها\n\n` +
+      `📄 *ترجمة الملازم والملفات إلى PDF:*\n` +
+      `• ارفع أو حوّل أي ملزمة PDF أو صورة صفحة محاضرة، واختار: ترجمة مباشرة (عربي/إنكليزي)، ترجمة مختلطة (النص الأصلي وتحته ترجمته)، أو ملخص.\n\n` +
+      `🔗 *تحليل وسحب أي رابط ملف بالعالم:*\n` +
+      `• الصق أي رابط (APK, PDF, ZIP, RAR, Pixeldrain, MediaFire...) وراح يحلله ويسحبه فوراً.\n\n` +
+      `🎬 *التصفح والريلز والفيديوهات:*\n` +
+      `• *ريلز* أو *شورتس* ⬅️ تقليب شورتس يوتيوب وتيك توك For You\n` +
+      `• *مقترحات* / *اشترك بقناة [الاسم]* / *قنواتي*\n` +
+      `• الصق أي رابط فيديو (يوتيوب، Kick، تيك توك) مع إمكانية القص مثل: *اول 3 ساعات [الرابط]*\n\n` +
       `💬 *الذكاء الاصطناعي (Gemini Pro):*\n` +
-      `• اضغط *دردشة جمناي* أو اكتب *سؤال [سؤالك]* لأي محادثة أو كود أو شرح`;
+      `• اضغط *دردشة جمناي* أو اكتب *سؤال [سؤالك]*`;
 
     return bot.api.sendMessage(chatId, helpText, {
       parse_mode: 'Markdown',
@@ -1883,11 +2381,12 @@ bot.command('start', async (ctx) => {
   const welcomeMsg =
     `هلا بيك عيني 👋 نورت البوت!\n\n` +
     `هذا البوت صار مساعدك الشخصي الشامل داخل تليكرام ويكدر يسويلك كل هذني:\n` +
+    `• *ترجمة الملازم إلى PDF:* ارفع أو حوّل أي ملزمة PDF أو صورة صفحة محاضرة وراح يترجمها إلك (مباشر عربي/إنكليزي، أو مختلط النص الأصلي وتحته ترجمته) ويرجعها ملف PDF منسق.\n` +
+    `• *تحليل وسحب أي رابط ملف بالعالم:* دز أي رابط (APK, PDF, ZIP, Pixeldrain, MediaFire...) ويسحبه إلك فوراً.\n` +
     `• *البحث والتحميل من يوتيوب:* اكتب اسم أي أغنية، حلقة، أو فيديو وراح تطلعلك نتايج مرتبة ويا أزرار الدقة والتقسيم.\n` +
-    `• *تصفح الريلز والشورتس:* يوتيوب Shorts وتيك توك For You الطبيعي مقطع ورا مقطع بلا نهاية.\n` +
-    `• *سحب أي رابط أو ملف:* دز أي رابط (يوتيوب، Kick، تيك توك، أو رابط ملف APK/ZIP/PDF) ويكصّه أو يحمله إلك.\n` +
+    `• *تصفح الريلز والشورتس:* يوتيوب Shorts وتيك توك For You الطبيعي مقطع ورا مقطع.\n` +
     `• *إشعارات القنوات:* اشترك بأي قناة ويجيك إشعار أول ما تنزل فيديو أو تفتح بث مباشر.\n` +
-    `• *دردشة جمناي (Pro):* اسألني أي سؤال دراسي، برمجي، أو عام وراح أجاوبك مباشرة.\n\n` +
+    `• *دردشة جمناي (Pro):* اسألني أي سؤال دراسي، برمجي، أو عام.\n\n` +
     `👇 اختار من الأزرار بالأسفل أو اكتب طلبك مباشرة:`;
 
   await ctx.reply(welcomeMsg, {
@@ -1905,6 +2404,58 @@ bot.on('message:text', async (ctx) => {
     userState.chatMode = false;
     writeJson(STATE_FILE, userState);
     return ctx.reply('🏠 رجعنا للقائمة الرئيسية:', { reply_markup: getMainMenuKeyboard() });
+  }
+
+  // معالجة أي رابط أولاً حتى لو كان المستخدم بوضع دردشة جمناي
+  const urlMatch = text.match(/(https?:\/\/[^\s]+)/i);
+  if (urlMatch) {
+    const cleanUrl = urlMatch[1].replace(/[)>\]"']+$/, '');
+    const surroundingText = text.replace(urlMatch[1], ' ').trim();
+    const options = parseModifiers(surroundingText);
+
+    // 1. تحليل الرابط وسحبه كملف مباشر (APK, PDF, ZIP, Pixeldrain, MediaFire...)
+    const downloadedAsFile = await tryAnalyzeAndDownloadAnyFile(chatId, cleanUrl);
+    if (downloadedAsFile) return;
+
+    // 2. إذا حدد المستخدم الدقة أو الفترة الزمنية بجانب الرابط
+    if (options.hasExplicitQuality || options.section || options.splitMode === 'split' || options.splitMode === 'full') {
+      return processMediaDownload(chatId, {
+        url: cleanUrl,
+        quality: options.quality,
+        splitMode: options.splitMode,
+        section: options.section,
+        sectionLabel: options.sectionLabel
+      });
+    }
+
+    // 3. فحص الرابط كفيديو وعرض خيارات التحميل
+    const waitMsg = await bot.api.sendMessage(chatId, '🔎 جاي أفحص الرابط وأجهزلك خياراته...');
+    let linkTitle = '';
+    let linkDur = 0;
+    try {
+      const infoRaw = await runYtDlp([
+        cleanUrl,
+        '--dump-json',
+        '--skip-download'
+      ], {
+        cookieType: /youtube\.com|youtu\.be/i.test(cleanUrl) ? 'yt' : (/tiktok\.com/i.test(cleanUrl) ? 'tt' : 'none'),
+        extraArgs: ['--impersonate', 'chrome'],
+        timeoutMs: 20000
+      });
+      const info = JSON.parse(infoRaw.trim().split('\n')[0]);
+      linkTitle = info.title || '';
+      linkDur = info.duration || 0;
+    } catch (_) {}
+
+    await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+    const jobId = saveJob({ url: cleanUrl, title: linkTitle, duration: linkDur });
+    return sendOptionsMenu(chatId, {
+      title: linkTitle || cleanUrl,
+      duration: linkDur,
+      targetPrefix: 'j',
+      idRef: jobId,
+      showQualities: false
+    });
   }
 
   if (userState.chatMode) {
@@ -1963,7 +2514,7 @@ bot.on('message:text', async (ctx) => {
       return ctx.reply('📭 ما عندك قنوات مضافة للإشعارات بعد.', { reply_markup: kb });
     }
     const list = subscriptions.map((s, i) => `${i + 1}. ${s.channelName}`).join('\n');
-    return ctx.reply(`🔔 *قنواتك المشترك بيها (${subscriptions.length}):*\n\n${list}\n\n💡 للحذف اكتب: *الغاء اشتراك 1*`, {
+    return bot.api.sendMessage(chatId, `🔔 *قنواتك المشترك بيها (${subscriptions.length}):*\n\n${list}\n\n💡 للحذف اكتب: *الغاء اشتراك 1*`, {
       parse_mode: 'Markdown',
       reply_markup: kb
     });
@@ -1997,98 +2548,6 @@ bot.on('message:text', async (ctx) => {
     if (channelTarget) {
       return subscribeToChannelQuery(chatId, channelTarget);
     }
-  }
-
-  const urlMatch = text.match(/(https?:\/\/[^\s]+)/i);
-  if (urlMatch) {
-    const cleanUrl = urlMatch[1].replace(/[)>\]"']+$/, '');
-    const surroundingText = text.replace(urlMatch[1], ' ').trim();
-    const options = parseModifiers(surroundingText);
-
-    const isDirectExtension = /\.(zip|rar|7z|apk|ipa|pdf|exe|dmg|iso|mp3|m4a|wav|aac|ogg|flac|mp4|mkv|avi|mov|webm|ts)(\?.*)?$/i.test(cleanUrl);
-    const isKnownVideoSite = /(?:youtube\.com|youtu\.be|kick\.com|tiktok\.com|instagram\.com|facebook\.com|fb\.watch|twitter\.com|x\.com|vimeo\.com|dailymotion\.com|twitch\.tv|soundcloud\.com|t\.me)/i.test(cleanUrl);
-
-    if (isDirectExtension && !isKnownVideoSite) {
-      const urlName = decodeURIComponent(path.basename(new URL(cleanUrl).pathname) || 'file.bin');
-      const tempFile = `/tmp/file_${Date.now()}_${urlName.replace(/[\\/:*?"<>|]/g, '_')}`;
-      const waitMsg = await ctx.reply(`📥 جاي أسحب الملف (${urlName})...`);
-      try {
-        const res = await fetch(cleanUrl, {
-          redirect: 'follow',
-          headers: { 'User-Agent': CHROME_UA },
-          signal: AbortSignal.timeout(1000 * 60 * 6)
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const cType = (res.headers.get('content-type') || '').toLowerCase();
-        if (cType.includes('text/html')) throw new Error('HTML_PAGE');
-
-        await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tempFile));
-        const sizeMB = fs.statSync(tempFile).size / (1024 * 1024);
-
-        if (sizeMB <= 48) {
-          await bot.api.sendDocument(chatId, new InputFile(tempFile, urlName), {
-            caption: `📦 ${urlName} (${sizeMB.toFixed(1)} MB)`
-          });
-        } else {
-          await execCmd('split', ['-b', '46M', '-d', '-a', '2', tempFile, `${tempFile}.part`], 60000);
-          const partFiles = fs.readdirSync('/tmp')
-            .filter((f) => f.startsWith(`${path.basename(tempFile)}.part`))
-            .sort()
-            .map((f) => `/tmp/${f}`);
-
-          for (let i = 0; i < partFiles.length; i++) {
-            await bot.api.sendDocument(chatId, new InputFile(partFiles[i], `${urlName}.part${i + 1}`), {
-              caption: `📦 ${urlName} — الجزء ${i + 1} من ${partFiles.length}`
-            });
-            cleanup(partFiles[i]);
-          }
-        }
-        await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
-        cleanup(tempFile);
-        return;
-      } catch (_) {
-        cleanup(tempFile);
-        await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
-      }
-    }
-
-    if (options.hasExplicitQuality || options.section || options.splitMode === 'split' || options.splitMode === 'full') {
-      return processMediaDownload(chatId, {
-        url: cleanUrl,
-        quality: options.quality,
-        splitMode: options.splitMode,
-        section: options.section,
-        sectionLabel: options.sectionLabel
-      });
-    }
-
-    const waitMsg = await bot.api.sendMessage(chatId, '🔎 جاي أفحص الرابط وأجهزلك خياراته...');
-    let linkTitle = '';
-    let linkDur = 0;
-    try {
-      const infoRaw = await runYtDlp([
-        cleanUrl,
-        '--dump-json',
-        '--skip-download'
-      ], {
-        cookieType: /youtube\.com|youtu\.be/i.test(cleanUrl) ? 'yt' : (/tiktok\.com/i.test(cleanUrl) ? 'tt' : 'none'),
-        extraArgs: ['--impersonate', 'chrome'],
-        timeoutMs: 20000
-      });
-      const info = JSON.parse(infoRaw.trim().split('\n')[0]);
-      linkTitle = info.title || '';
-      linkDur = info.duration || 0;
-    } catch (_) {}
-
-    await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
-    const jobId = saveJob({ url: cleanUrl, title: linkTitle, duration: linkDur });
-    return sendOptionsMenu(chatId, {
-      title: linkTitle || cleanUrl,
-      duration: linkDur,
-      targetPrefix: 'j',
-      idRef: jobId,
-      showQualities: false
-    });
   }
 
   const isExplicitSearch = /^(?:بحث|يوتيوب|دورلي|ابحث)\s+/i.test(text);
