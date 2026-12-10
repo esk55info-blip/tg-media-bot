@@ -7,11 +7,11 @@ const { execFile } = require('child_process');
 const { pipeline } = require('stream/promises');
 const { Readable } = require('stream');
 
-process.on('uncaughtException', (err) => console.error('[UNCAUGHT]', err.message));
-process.on('unhandledRejection', (err) => console.error('[UNHANDLED]', err?.message || err));
+process.on('uncaughtException', (err) => console.error('[UNCAUGHT]', err?.stack || err));
+process.on('unhandledRejection', (err) => console.error('[UNHANDLED]', err?.stack || err));
 
 // ============================================================
-// 👑 قائمة الأونرات الإضافيين (التعديل من هذا الملف فقط - لا يوجد أي أمر بالبوت)
+// 👑 قائمة الأونرات الإضافيين (التعديل من هذا الملف فقط)
 // مثال: const EXTRA_OWNERS = ['123456789', '987654321'];
 // ============================================================
 const EXTRA_OWNERS = [
@@ -39,10 +39,11 @@ if (!BOT_TOKEN) {
 const USE_LOCAL_API = Boolean((process.env.TG_API_ID || '').trim() && (process.env.TG_API_HASH || '').trim());
 
 const PORT = process.env.PORT || 7860;
-http.createServer((req, res) => {
+const healthServer = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Telegram Iraqi Media & AI Bot is Running 24/7!');
-}).listen(PORT, () => console.log('Health server listening on port', PORT));
+});
+healthServer.listen(PORT, () => console.log('Health server listening on port', PORT));
 
 const DATA_DIR = path.join(__dirname, 'data');
 const CACHE_FILE = path.join(DATA_DIR, 'search_cache.json');
@@ -67,24 +68,50 @@ function writeJson(filePath, data) {
   } catch (_) {}
 }
 
-let searchCache = readJson(CACHE_FILE, { results: [], page: 0, query: '', mode: 'search', fetchCount: 15 });
+// تخزين معزول لكل محادثة (chatId) لتجنب تضارب البيانات بين الأونرات
+let searchCacheByChat = readJson(CACHE_FILE, {});
 let subscriptions = readJson(SUBS_FILE, []);
 let userInterests = readJson(INTERESTS_FILE, { channels: [], history: [] });
 let jobsStore = readJson(JOBS_FILE, {});
-let userState = readJson(STATE_FILE, {
-  chatMode: false,
-  reelsPlatform: 'yt',
-  seenReels: []
-});
+let userStateByChat = readJson(STATE_FILE, {});
 
 let reelsQueue = { yt: [], tt: [] };
+const activeLocks = new Set();
+
+function getChatCache(chatId) {
+  const key = String(chatId);
+  if (!searchCacheByChat[key] || !Array.isArray(searchCacheByChat[key].results)) {
+    searchCacheByChat[key] = { results: [], page: 0, query: '', mode: 'search', fetchCount: 15 };
+  }
+  return searchCacheByChat[key];
+}
+
+function setChatCache(chatId, data) {
+  searchCacheByChat[String(chatId)] = data;
+  writeJson(CACHE_FILE, searchCacheByChat);
+}
+
+function getChatState(chatId) {
+  const key = String(chatId);
+  if (!userStateByChat[key] || typeof userStateByChat[key] !== 'object') {
+    userStateByChat[key] = { chatMode: false, reelsPlatform: 'yt', seenReels: [] };
+  }
+  if (!Array.isArray(userStateByChat[key].seenReels)) {
+    userStateByChat[key].seenReels = [];
+  }
+  return userStateByChat[key];
+}
+
+function saveChatState(chatId) {
+  writeJson(STATE_FILE, userStateByChat);
+}
 
 function saveJob(jobObj) {
   const id = crypto.randomBytes(4).toString('hex');
   jobsStore[id] = { ...jobObj, createdAt: Date.now() };
   const keys = Object.keys(jobsStore);
-  if (keys.length > 80) {
-    for (const oldKey of keys.slice(0, keys.length - 80)) {
+  if (keys.length > 100) {
+    for (const oldKey of keys.slice(0, keys.length - 100)) {
       delete jobsStore[oldKey];
     }
   }
@@ -102,10 +129,67 @@ function recordInterest(title, channel = '') {
   writeJson(INTERESTS_FILE, userInterests);
 }
 
-const HAS_YT_COOKIES = fs.existsSync('/tmp/cookies.txt');
-const HAS_TT_COOKIES = fs.existsSync('/tmp/tt_cookies.txt');
+// تعقيم النصوص لوضع Markdown في تليكرام لمنع خطأ can't parse entities
+function escapeMd(text) {
+  return String(text || '').replace(/([_*`\[])/g, '\\$1');
+}
 
-const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+// تقصير أسماء الملفات المؤقتة بأمان لمنع خطأ ENAMETOOLONG في لينكس
+function safeTempFilename(rawName, maxBytes = 100) {
+  const cleaned = String(rawName || 'file').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim() || 'file';
+  const parsed = path.parse(cleaned);
+  const ext = parsed.ext.slice(0, 15);
+  let base = parsed.name || 'file';
+  while (Buffer.byteLength(base + ext, 'utf8') > maxBytes && base.length > 1) {
+    base = base.slice(0, -1);
+  }
+  return `${base}${ext}`;
+}
+
+// تقسيم الرسائل الطويلة تلقائياً لتجنب حد 4096 حرف في تليكرام
+async function sendLongMessage(chatId, text, extra = {}) {
+  const content = String(text || '').trim();
+  if (!content) return;
+  const MAX_LEN = 3950;
+  if (content.length <= MAX_LEN) {
+    return bot.api.sendMessage(chatId, content, extra);
+  }
+
+  const chunks = [];
+  let remaining = content;
+  while (remaining.length > MAX_LEN) {
+    let splitIdx = remaining.lastIndexOf('\n', MAX_LEN);
+    if (splitIdx < MAX_LEN * 0.5) splitIdx = remaining.lastIndexOf(' ', MAX_LEN);
+    if (splitIdx < MAX_LEN * 0.5) splitIdx = MAX_LEN;
+    chunks.push(remaining.slice(0, splitIdx).trim());
+    remaining = remaining.slice(splitIdx).trim();
+  }
+  if (remaining) chunks.push(remaining);
+
+  for (let i = 0; i < chunks.length; i++) {
+    const isLast = i === chunks.length - 1;
+    await bot.api.sendMessage(chatId, chunks[i], isLast ? extra : {});
+  }
+}
+
+// Fetch بمهلة اتصال فقط (تُلغى بمجرد وصول الترويسات حتى لا ينقطع تحميل الملفات الكبيرة)
+async function fetchWithConnectTimeout(url, options = {}, connectTimeoutMs = 30000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), connectTimeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    clearTimeout(timer);
+    return res;
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+}
+
+const HAS_YT_COOKIES = () => fs.existsSync('/tmp/cookies.txt');
+const HAS_TT_COOKIES = () => fs.existsSync('/tmp/tt_cookies.txt');
+
+const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 
 function parseNetscapeCookiesForBrowser(filePath) {
   if (!fs.existsSync(filePath)) return [];
@@ -163,6 +247,9 @@ async function getPlaywrightBrowser() {
       '--disable-blink-features=AutomationControlled'
     ]
   });
+  sharedBrowser.on('disconnected', () => {
+    sharedBrowser = null;
+  });
   return sharedBrowser;
 }
 
@@ -193,14 +280,34 @@ function execCmd(bin, args, timeoutMs = 1000 * 60 * 12) {
   });
 }
 
-function runYtDlp(args, { cookieType = 'yt', extraArgs = [], timeoutMs = 1000 * 60 * 12 } = {}) {
+async function runYtDlp(args, { cookieType = 'yt', extraArgs = [], timeoutMs = 1000 * 60 * 12 } = {}) {
   let cookieArgs = [];
-  if (cookieType === 'yt' && HAS_YT_COOKIES) cookieArgs = ['--cookies', '/tmp/cookies.txt'];
-  if (cookieType === 'tt' && HAS_TT_COOKIES) cookieArgs = ['--cookies', '/tmp/tt_cookies.txt'];
-  return execCmd('yt-dlp', [...BASE_YTDLP_ARGS, ...cookieArgs, ...extraArgs, ...args], timeoutMs);
+  if (cookieType === 'yt' && HAS_YT_COOKIES()) cookieArgs = ['--cookies', '/tmp/cookies.txt'];
+  if (cookieType === 'tt' && HAS_TT_COOKIES()) cookieArgs = ['--cookies', '/tmp/tt_cookies.txt'];
+
+  try {
+    return await execCmd('yt-dlp', [...BASE_YTDLP_ARGS, ...cookieArgs, ...extraArgs, ...args], timeoutMs);
+  } catch (err) {
+    // في حال عدم توفر curl_cffi في السيرفر وفشل خيار --impersonate، أعد المحاولة بدونه تلقائياً
+    if (extraArgs.includes('--impersonate') && /impersonate/i.test(err.message)) {
+      const filteredExtra = [];
+      for (let i = 0; i < extraArgs.length; i++) {
+        if (extraArgs[i] === '--impersonate') {
+          i++;
+          continue;
+        }
+        filteredExtra.push(extraArgs[i]);
+      }
+      return execCmd('yt-dlp', [...BASE_YTDLP_ARGS, ...cookieArgs, ...filteredExtra, ...args], timeoutMs);
+    }
+    throw err;
+  }
 }
 
-async function askGemini(prompt, { model = 'gemini-2.5-flash', jsonMode = false, timeoutMs = 25000, inlineFile = null } = {}) {
+// =========================================================================
+// نظام Gemini المحدث بنماذج 2026 النشطة مع التراجع التلقائي
+// =========================================================================
+async function askGemini(prompt, { model = 'gemini-3.5-flash-lite', jsonMode = false, timeoutMs = 25000, inlineFile = null } = {}) {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return null;
 
@@ -232,21 +339,32 @@ async function askGemini(prompt, { model = 'gemini-2.5-flash', jsonMode = false,
       signal: AbortSignal.timeout(timeoutMs)
     });
 
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      console.warn(`[GEMINI_WARN] ${targetModel} HTTP ${res.status}: ${errBody.slice(0, 180)}`);
+      return null;
+    }
     const data = await res.json();
     return (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim() || null;
   };
 
-  try {
-    const primary = await callModel(model);
-    if (primary) return primary;
-    if (model !== 'gemini-2.5-flash') {
-      return await callModel('gemini-2.5-flash');
+  // ترتيب النماذج النشطة حالياً لضمان العمل على الحسابات المجانية والمدفوعة
+  const fallbackChain = Array.from(new Set([
+    model,
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite'
+  ]));
+
+  for (const candidateModel of fallbackChain) {
+    try {
+      const result = await callModel(candidateModel);
+      if (result) return result;
+    } catch (err) {
+      console.warn(`[GEMINI_ERR] ${candidateModel}:`, err.message);
     }
-    return null;
-  } catch (_) {
-    return null;
   }
+  return null;
 }
 
 async function getYouTubeSuggestions(query) {
@@ -269,6 +387,23 @@ function cleanup(targets) {
     }
   }
 }
+
+// تنظيف دوري للملفات المؤقتة القديمة في /tmp كل 30 دقيقة
+setInterval(() => {
+  try {
+    const now = Date.now();
+    const maxAgeMs = 45 * 60 * 1000;
+    for (const file of fs.readdirSync('/tmp')) {
+      if (/^(?:dl_|br_|translated_|part_|reel_|audio_|video_|src_)/.test(file)) {
+        const full = path.join('/tmp', file);
+        const stat = fs.statSync(full);
+        if (now - stat.mtimeMs > maxAgeMs) {
+          fs.unlinkSync(full);
+        }
+      }
+    }
+  } catch (_) {}
+}, 30 * 60 * 1000);
 
 function formatDuration(sec) {
   if (!sec || isNaN(sec)) return 'غير محدد';
@@ -351,12 +486,18 @@ function extractFilenameFromHeaders(res, fallbackUrl) {
 
   const utfMatch = disp.match(/filename\*=UTF-8''([^;]+)/i);
   if (utfMatch) {
-    try { fileName = decodeURIComponent(utfMatch[1].trim()); } catch (_) {}
+    try {
+      fileName = decodeURIComponent(utfMatch[1].trim().replace(/^["']|["']$/g, ''));
+    } catch (_) {}
   }
   if (!fileName) {
     const stdMatch = disp.match(/filename="?([^";]+)"?/i);
     if (stdMatch) {
-      try { fileName = decodeURIComponent(stdMatch[1].trim()); } catch (_) { fileName = stdMatch[1].trim(); }
+      try {
+        fileName = decodeURIComponent(stdMatch[1].trim());
+      } catch (_) {
+        fileName = stdMatch[1].trim();
+      }
     }
   }
   if (!fileName) {
@@ -367,7 +508,7 @@ function extractFilenameFromHeaders(res, fallbackUrl) {
     } catch (_) {}
   }
 
-  fileName = (fileName || 'downloaded_file').replace(/[\\/:*?"<>|]/g, '_');
+  fileName = (fileName || 'downloaded_file').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
 
   const ct = (res.headers.get('content-type') || '').toLowerCase();
   if (!path.extname(fileName)) {
@@ -393,7 +534,7 @@ async function sendLocalFileToTelegram(chatId, tempFile, fileName, waitMsgId = n
 
   if (sizeMB <= maxAllowedMB) {
     await bot.api.sendDocument(chatId, new InputFile(tempFile, fileName), {
-      caption: `📦 *${fileName}*\n💾 الحجم: ${sizeMB.toFixed(2)} MB`,
+      caption: `📦 *${escapeMd(fileName)}*\n💾 الحجم: ${sizeMB.toFixed(2)} MB`,
       parse_mode: 'Markdown'
     });
     if (waitMsgId) await bot.api.deleteMessage(chatId, waitMsgId).catch(() => {});
@@ -407,11 +548,12 @@ async function sendLocalFileToTelegram(chatId, tempFile, fileName, waitMsgId = n
   );
 }
 
-async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl) {
+async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl, depth = 0) {
+  if (depth > 2) return false;
   let targetUrl = rawUrl.trim();
 
-  // تطبيع روابط Pixeldrain (سواء /u/ أو /api/file/)
-  const pdUserMatch = targetUrl.match(/^https?:\/\/pixeldrain\.com\/u\/([a-zA-Z0-9_-]+)/i);
+  // تطبيع روابط Pixeldrain
+  const pdUserMatch = targetUrl.match(/^https?:\/\/(?:www\.)?pixeldrain\.(?:com|net)\/u\/([a-zA-Z0-9_-]+)/i);
   if (pdUserMatch) {
     targetUrl = `https://pixeldrain.com/api/file/${pdUserMatch[1]}?download`;
   }
@@ -427,16 +569,15 @@ async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl) {
 
   if (isKnownStreamingPlatform && !hasExplicitFileExt) return false;
 
-  // المحاولة 1: السحب المباشر عبر HTTP Fetch
+  // المحاولة 1: السحب المباشر عبر HTTP Fetch بدون قطع أثناء تدفق الملف
   try {
-    const res = await fetch(targetUrl, {
+    const res = await fetchWithConnectTimeout(targetUrl, {
       redirect: 'follow',
       headers: {
         'User-Agent': CHROME_UA,
         'Accept': '*/*'
-      },
-      signal: AbortSignal.timeout(30000)
-    });
+      }
+    }, 30000);
 
     if (res.ok && res.body) {
       const cType = (res.headers.get('content-type') || '').toLowerCase();
@@ -445,8 +586,12 @@ async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl) {
 
       if (!isHtmlPage) {
         const fileName = extractFilenameFromHeaders(res, targetUrl);
-        const tempFile = `/tmp/dl_${Date.now()}_${fileName}`;
-        const waitMsg = await bot.api.sendMessage(chatId, `📥 جاي أحلّل وأسحب الملف:\n*${fileName}* ...`, { parse_mode: 'Markdown' });
+        const tempFile = `/tmp/dl_${Date.now()}_${safeTempFilename(fileName)}`;
+        const waitMsg = await bot.api.sendMessage(
+          chatId,
+          `📥 جاي أحلّل وأسحب الملف:\n*${escapeMd(fileName)}* ...`,
+          { parse_mode: 'Markdown' }
+        );
 
         try {
           await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tempFile));
@@ -462,19 +607,23 @@ async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl) {
         const htmlText = await res.text().catch(() => '');
         const directLinkMatch =
           htmlText.match(/href="(https?:\/\/download\d*\.mediafire\.com\/[^"]+)"/i) ||
+          htmlText.match(/id="downloadButton"[^>]*href="([^"]+)"/i) ||
           htmlText.match(/href="(https?:\/\/[^"]+\.(?:apk|zip|rar|7z|pdf|ipa|exe|mp4|mp3)[^"]*)"/i);
 
         if (directLinkMatch && directLinkMatch[1]) {
-          return tryAnalyzeAndDownloadAnyFile(chatId, directLinkMatch[1]);
+          const resolvedUrl = new URL(directLinkMatch[1], targetUrl).href;
+          return tryAnalyzeAndDownloadAnyFile(chatId, resolvedUrl, depth + 1);
         }
       }
+    } else if (res.body) {
+      await res.body.cancel().catch(() => {});
     }
   } catch (err) {
     console.error('[FETCH_FILE_ERR]', err.message);
   }
 
   // المحاولة 2: فتح الرابط بمتصفح Chromium إذا كان يتطلب نقرة تحميل أو جافاسكربت
-  if (hasExplicitFileExt || /pixeldrain\.com|mediafire\.com|mega\.nz|dropbox\.com|sourceforge\.net|github\.com\/.*\/releases/i.test(targetUrl)) {
+  if (hasExplicitFileExt || /pixeldrain\.(?:com|net)|mediafire\.com|mega\.nz|dropbox\.com|sourceforge\.net|github\.com\/.*\/releases/i.test(targetUrl)) {
     let context = null;
     const waitMsg = await bot.api.sendMessage(chatId, '🌐 جاي أفتح الرابط بالمتصفح لسحب الملف...');
     try {
@@ -496,8 +645,8 @@ async function tryAnalyzeAndDownloadAnyFile(chatId, rawUrl) {
       }
 
       if (download) {
-        const suggestedName = (download.suggestedFilename() || 'downloaded_file').replace(/[\\/:*?"<>|]/g, '_');
-        const tempFile = `/tmp/br_${Date.now()}_${suggestedName}`;
+        const suggestedName = (download.suggestedFilename() || 'downloaded_file').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
+        const tempFile = `/tmp/br_${Date.now()}_${safeTempFilename(suggestedName)}`;
         await download.saveAs(tempFile);
         await sendLocalFileToTelegram(chatId, tempFile, suggestedName, waitMsg.message_id);
         cleanup(tempFile);
@@ -570,7 +719,7 @@ async function generateFormattedPdfFromSections(sections, { mode, targetLang, do
   @import url('https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700&display=swap');
   * { box-sizing: border-box; }
   body {
-    font-family: 'Tajawal', 'DejaVu Sans', Arial, sans-serif;
+    font-family: 'Tajawal', 'Noto Sans Arabic', 'DejaVu Sans', Tahoma, Arial, sans-serif;
     margin: 0;
     padding: 24px 28px;
     color: #111827;
@@ -641,7 +790,7 @@ async function generateFormattedPdfFromSections(sections, { mode, targetLang, do
   const browser = await getPlaywrightBrowser();
   const page = await browser.newPage();
   try {
-    await page.setContent(htmlContent, { waitUntil: 'networkidle', timeout: 25000 }).catch(() => {});
+    await page.setContent(htmlContent, { waitUntil: 'load', timeout: 12000 }).catch(() => {});
     await page.pdf({
       path: outPdfPath,
       format: 'A4',
@@ -683,9 +832,9 @@ async function processDocumentTranslationJob(chatId, docJob, { mode, targetLang 
       `{"title":"عنوان مناسب للملف","sections":[{"heading":"عنوان فرعي إن وجد أو فارغ","original":"النص الأصلي باللغة الأم","translated":"النص المترجم"}]}`;
 
     const aiJsonRaw = await askGemini(prompt, {
-      model: 'gemini-2.5-pro',
+      model: 'gemini-4-hydrogen',
       jsonMode: true,
-      timeoutMs: 90000,
+      timeoutMs: 110000,
       inlineFile: {
         base64: base64Data,
         mimeType: docJob.mimeType
@@ -693,7 +842,7 @@ async function processDocumentTranslationJob(chatId, docJob, { mode, targetLang 
     });
 
     if (!aiJsonRaw) {
-      throw new Error('لم يصل رد من نموذج الترجمة، تأكد أن حجم الملزمة أقل من 20MB.');
+      throw new Error('لم يصل رد من نموذج الترجمة، تأكد أن حجم الملزمة أقل من 20MB ومفتاح Gemini فعال.');
     }
 
     let parsed;
@@ -724,13 +873,13 @@ async function processDocumentTranslationJob(chatId, docJob, { mode, targetLang 
           ? `ملخص_${targetLang === 'ar' ? 'عربي' : 'انكليزي'}`
           : `مترجم_${targetLang === 'ar' ? 'عربي' : 'انكليزي'}`;
 
-    const cleanBase = path.parse(docJob.fileName || 'document').name.replace(/[\\/:*?"<>|]/g, '_');
+    const cleanBase = path.parse(docJob.fileName || 'document').name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
     const finalPdfName = `${cleanBase}_${suffix}.pdf`;
 
     await bot.api.sendDocument(chatId, new InputFile(outPdfPath, finalPdfName), {
       caption:
         `✅ *تمت ترجمة الملزمة وتجهيز ملف PDF بنجاح!*\n` +
-        `📄 الملف: *${finalPdfName}*\n` +
+        `📄 الملف: *${escapeMd(finalPdfName)}*\n` +
         `📑 عدد المقاطع: ${sections.length}`,
       parse_mode: 'Markdown'
     });
@@ -926,7 +1075,7 @@ async function smartYouTubeSearch(rawQuery, fetchCount = 15) {
     const suggestions = await getYouTubeSuggestions(usedQuery);
     if (suggestions.length > 0) {
       usedQuery = suggestions[0];
-      correctionNote = `💡 وسّعت البحث تلقائياً إلى: *${usedQuery}*`;
+      correctionNote = `💡 وسّعت البحث تلقائياً إلى: *${escapeMd(usedQuery)}*`;
     }
   }
 
@@ -944,7 +1093,7 @@ async function smartYouTubeSearch(rawQuery, fetchCount = 15) {
         return {
           items,
           usedQuery: sug,
-          correctionNote: `💡 بحثت بأقرب اقتراح من يوتيوب: *${sug}*`
+          correctionNote: `💡 بحثت بأقرب اقتراح من يوتيوب: *${escapeMd(sug)}*`
         };
       }
     } catch (_) {}
@@ -962,7 +1111,7 @@ async function smartYouTubeSearch(rawQuery, fetchCount = 15) {
         return {
           items,
           usedQuery: fixedQuery,
-          correctionNote: `🤖 صححت عبارة البحث تلقائياً إلى: *${fixedQuery}*`
+          correctionNote: `🤖 صححت عبارة البحث تلقائياً إلى: *${escapeMd(fixedQuery)}*`
         };
       }
     } catch (_) {}
@@ -972,7 +1121,7 @@ async function smartYouTubeSearch(rawQuery, fetchCount = 15) {
 }
 
 async function subscribeRealYouTubeAccount(channelId) {
-  if (!HAS_YT_COOKIES || !channelId) return false;
+  if (!HAS_YT_COOKIES() || !channelId) return false;
   try {
     const cookieLines = fs.readFileSync('/tmp/cookies.txt', 'utf8').split('\n');
     const cookiePairs = [];
@@ -1007,7 +1156,7 @@ async function subscribeRealYouTubeAccount(channelId) {
       },
       body: JSON.stringify({
         context: {
-          client: { clientName: 'WEB', clientVersion: '2.20261101.00.00' }
+          client: { clientName: 'WEB', clientVersion: '2.20261201.00.00' }
         },
         channelIds: [channelId]
       }),
@@ -1062,7 +1211,7 @@ async function buildYouTubeRecommendations() {
     }
   };
 
-  if (HAS_YT_COOKIES) {
+  if (HAS_YT_COOKIES()) {
     try {
       const homeItems = await fetchYouTubeEntries('https://www.youtube.com', 10);
       addUnique(homeItems);
@@ -1080,7 +1229,7 @@ async function buildYouTubeRecommendations() {
       `بناءً على اهتمامات المستخدم التالية في يوتيوب: ${seedTopics.join(' | ')}\n` +
       `اقترح 2 عبارات بحث قصيرة لاكتشاف فيديوهات أو حلقات جديدة وممتعة تناسب ذوقه.\n` +
       `أرجع JSON مصفوفة نصوص فقط مثل: ["عبارة 1", "عبارة 2"]`,
-      { jsonMode: true, timeoutMs: 8000 }
+      { jsonMode: true, timeoutMs: 10000 }
     );
     if (aiQueriesRaw) {
       try {
@@ -1119,7 +1268,7 @@ async function fetchYouTubeRealShortsSequence(seenSet) {
   };
 
   try {
-    const cookieHeader = HAS_YT_COOKIES ? buildCookieHeader('/tmp/cookies.txt', 'youtube.com') : '';
+    const cookieHeader = HAS_YT_COOKIES() ? buildCookieHeader('/tmp/cookies.txt', 'youtube.com') : '';
     const res = await fetch('https://www.youtube.com/shorts', {
       headers: {
         'User-Agent': CHROME_UA,
@@ -1157,7 +1306,7 @@ async function fetchYouTubeRealShortsSequence(seenSet) {
           context: {
             client: {
               clientName: 'WEB',
-              clientVersion: '2.20261101.00.00',
+              clientVersion: '2.20261201.00.00',
               hl: 'ar',
               gl: 'IQ'
             }
@@ -1193,7 +1342,7 @@ async function fetchYouTubeRealShortsSequence(seenSet) {
         locale: 'ar-IQ',
         extraHTTPHeaders: { 'Referer': 'https://www.youtube.com/' }
       });
-      if (HAS_YT_COOKIES) {
+      if (HAS_YT_COOKIES()) {
         const ytCookies = parseNetscapeCookiesForBrowser('/tmp/cookies.txt');
         if (ytCookies.length) await context.addCookies(ytCookies);
       }
@@ -1269,7 +1418,7 @@ async function fetchTikTokForYouFeed(seenSet) {
       }
     });
 
-    if (HAS_TT_COOKIES) {
+    if (HAS_TT_COOKIES()) {
       const ttCookies = parseNetscapeCookiesForBrowser('/tmp/tt_cookies.txt');
       if (ttCookies.length > 0) {
         await context.addCookies(ttCookies);
@@ -1295,7 +1444,7 @@ async function fetchTikTokForYouFeed(seenSet) {
       } catch (_) {}
     });
 
-    const targetFeed = HAS_TT_COOKIES ? 'https://www.tiktok.com/foryou' : 'https://www.tiktok.com/explore';
+    const targetFeed = HAS_TT_COOKIES() ? 'https://www.tiktok.com/foryou' : 'https://www.tiktok.com/explore';
     await page.goto(targetFeed, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.waitForTimeout(3500);
 
@@ -1330,8 +1479,8 @@ async function fetchTikTokForYouFeed(seenSet) {
   return results;
 }
 
-async function refillReelsQueue(platform) {
-  const seenSet = new Set(userState.seenReels || []);
+async function refillReelsQueue(platform, seenList = []) {
+  const seenSet = new Set(seenList);
   if (platform === 'yt') {
     const items = await fetchYouTubeRealShortsSequence(seenSet);
     for (const it of items) {
@@ -1371,7 +1520,7 @@ async function downloadTikTokReelFile(item, outFile) {
       userAgent: CHROME_UA,
       extraHTTPHeaders: { 'Referer': 'https://www.tiktok.com/' }
     });
-    if (HAS_TT_COOKIES) {
+    if (HAS_TT_COOKIES()) {
       const ttCookies = parseNetscapeCookiesForBrowser('/tmp/tt_cookies.txt');
       if (ttCookies.length) await context.addCookies(ttCookies);
     }
@@ -1446,9 +1595,10 @@ function getMainMenuKeyboard() {
 }
 
 async function sendNextReel(chatId, platform) {
+  const state = getChatState(chatId);
   const waitMsg = await bot.api.sendMessage(chatId, '⏳ ثواني، جاي أجهزلك المقطع...');
   if (reelsQueue[platform].length === 0) {
-    await refillReelsQueue(platform);
+    await refillReelsQueue(platform, state.seenReels);
   }
 
   const item = reelsQueue[platform].shift();
@@ -1464,8 +1614,8 @@ async function sendNextReel(chatId, platform) {
     );
   }
 
-  userState.seenReels = [item.id, ...(userState.seenReels || [])].slice(0, 200);
-  writeJson(STATE_FILE, userState);
+  state.seenReels = [item.id, ...state.seenReels].slice(0, 250);
+  saveChatState(chatId);
 
   const id = Date.now();
   const outFile = `/tmp/reel_${id}.mp4`;
@@ -1560,8 +1710,8 @@ async function checkSubscriptionsForNewVideos(manualCheck = false) {
 
       const caption =
         `🔔 *إشعار من اشتراكاتك (${typeBadge})*\n` +
-        `📺 القناة: *${sub.channelName || latest.uploader}*\n` +
-        `📌 العنوان: *${latest.title}*${durationStr}\n` +
+        `📺 القناة: *${escapeMd(sub.channelName || latest.uploader)}*\n` +
+        `📌 العنوان: *${escapeMd(latest.title)}*${durationStr}\n` +
         `📅 النشر: ${formatUploadDateExact(latest)}`;
 
       for (const ownerChatId of OWNER_IDS) {
@@ -1572,7 +1722,7 @@ async function checkSubscriptionsForNewVideos(manualCheck = false) {
             reply_markup: kb
           });
         } catch (_) {
-          await bot.api.sendMessage(ownerChatId, caption, { reply_markup: kb }).catch(() => {});
+          await bot.api.sendMessage(ownerChatId, caption.replace(/[*\\]/g, ''), { reply_markup: kb }).catch(() => {});
         }
       }
     }
@@ -1658,6 +1808,7 @@ async function processMediaDownload(chatId, { url, title = '', uploader = '', qu
     }
 
     const sectionArgs = section ? ['--download-sections', section] : [];
+    const MAX_TG_MB = USE_LOCAL_API ? 1900 : 47;
 
     if (quality === 'audio') {
       outFile = `/tmp/audio_${id}.mp3`;
@@ -1672,7 +1823,10 @@ async function processMediaDownload(chatId, { url, title = '', uploader = '', qu
       ]);
 
       const sizeMB = fs.statSync(outFile).size / (1024 * 1024);
-      const safeName = `${(title || 'audio').replace(/[\\/:*?"<>|]/g, '_')}.mp3`;
+      if (sizeMB > MAX_TG_MB) {
+        throw new Error(`حجم الملف الصوتي (${sizeMB.toFixed(1)} MB) أكبر من حد تليكرام (${MAX_TG_MB} MB)`);
+      }
+      const safeName = `${safeTempFilename(title || 'audio', 90)}.mp3`;
       await bot.api.sendAudio(chatId, new InputFile(outFile, safeName), {
         caption: `🎵 ${title || 'تم تحميل الصوت'}${rangeNote} (${sizeMB.toFixed(1)} MB)`
       });
@@ -1701,9 +1855,8 @@ async function processMediaDownload(chatId, { url, title = '', uploader = '', qu
 
     const sizeMB = fs.statSync(outFile).size / (1024 * 1024);
     const durationSec = await getVideoDurationSec(outFile);
-    const safeTitle = (title || 'video').replace(/[\\/:*?"<>|]/g, '_');
+    const safeTitle = safeTempFilename(title || 'video', 85);
 
-    const MAX_TG_MB = USE_LOCAL_API ? 1900 : 47;
     if (sizeMB > MAX_TG_MB && durationSec > 30) {
       const segSec = Math.max(45, Math.floor(((MAX_TG_MB - 5) / sizeMB) * durationSec));
       splitFiles = await splitVideoFile(outFile, segSec, id);
@@ -1802,7 +1955,7 @@ async function processMediaDownload(chatId, { url, title = '', uploader = '', qu
 
 async function sendOptionsMenu(chatId, { title = '', duration = 0, targetPrefix, idRef, showQualities = false }) {
   const durNote = duration ? `\n⏱ المدة: ${formatDuration(duration)}` : '';
-  const headerText = `⚙️ *خيارات المشاهدة والتحميل:*\n🎬 ${title || 'رابط خارجي'}${durNote}`;
+  const headerText = `⚙️ *خيارات المشاهدة والتحميل:*\n🎬 ${escapeMd(title || 'رابط خارجي')}${durNote}`;
 
   const kb = new InlineKeyboard();
   if (!showQualities) {
@@ -1826,22 +1979,23 @@ async function sendOptionsMenu(chatId, { title = '', duration = 0, targetPrefix,
 }
 
 async function showVideoCardsPage(chatId, pageIndex) {
+  const cache = getChatCache(chatId);
   const perPage = 5;
   const start = pageIndex * perPage;
 
-  if (start >= searchCache.results.length && searchCache.mode === 'search' && searchCache.query) {
-    const newLimit = (searchCache.fetchCount || 15) + 15;
+  if (start >= cache.results.length && cache.mode === 'search' && cache.query) {
+    const newLimit = (cache.fetchCount || 15) + 15;
     const waitMsg = await bot.api.sendMessage(chatId, '🔎 جاي أجيبلك نتائج إضافية...');
-    const { items } = await smartYouTubeSearch(searchCache.query, newLimit);
+    const { items } = await smartYouTubeSearch(cache.query, newLimit);
     await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
-    if (items.length > searchCache.results.length) {
-      searchCache.results = items;
-      searchCache.fetchCount = newLimit;
-      writeJson(CACHE_FILE, searchCache);
+    if (items.length > cache.results.length) {
+      cache.results = items;
+      cache.fetchCount = newLimit;
+      setChatCache(chatId, cache);
     }
   }
 
-  const slice = searchCache.results.slice(start, start + perPage);
+  const slice = cache.results.slice(start, start + perPage);
   if (!slice.length) {
     return bot.api.sendMessage(chatId, 'ماكو نتائج إضافية بعد، جرّب تبحث بكلمة ثانية.');
   }
@@ -1852,15 +2006,15 @@ async function showVideoCardsPage(chatId, pageIndex) {
     const num = idx + 1;
     const viewsText = formatViews(v.viewCount) ? `  |  👁 ${formatViews(v.viewCount)}` : '';
     const cardCaption =
-      `*${num}.* ${v.title}\n` +
-      `📺 ${v.uploader}\n` +
+      `*${num}.* ${escapeMd(v.title)}\n` +
+      `📺 ${escapeMd(v.uploader)}\n` +
       `⏱ ${formatDuration(v.duration)}  |  📅 ${formatUploadDateExact(v)}${viewsText}`;
 
     const kb = new InlineKeyboard()
       .text('📥 خيارات التحميل', `s_opt:${idx}`)
       .text('🔔 اشتراك', `s_sub:${idx}`);
 
-    if (searchCache.mode === 'feed') {
+    if (cache.mode === 'feed') {
       kb.row().text('👍 عجبني هذا المحتوى', `s_like:${idx}`);
     }
 
@@ -1871,13 +2025,13 @@ async function showVideoCardsPage(chatId, pageIndex) {
         reply_markup: kb
       });
     } catch (_) {
-      await bot.api.sendMessage(chatId, cardCaption, { reply_markup: kb });
+      await bot.api.sendMessage(chatId, cardCaption.replace(/[*\\]/g, ''), { reply_markup: kb });
     }
     await new Promise((r) => setTimeout(r, 150));
   }
 
   const navKb = new InlineKeyboard();
-  if (searchCache.mode === 'feed') {
+  if (cache.mode === 'feed') {
     navKb.text('🔄 مقترحات جديدة', 'menu:feed').text('🏠 الرئيسية', 'menu:home');
   } else {
     navKb.text('➡️ التالي (نتائج أكثر)', `page:${pageIndex + 1}`).text('🏠 الرئيسية', 'menu:home');
@@ -1898,11 +2052,10 @@ async function executeSearch(chatId, rawQuery) {
   }
 
   if (correctionNote) {
-    await bot.api.sendMessage(chatId, correctionNote);
+    await bot.api.sendMessage(chatId, correctionNote, { parse_mode: 'Markdown' }).catch(() => {});
   }
 
-  searchCache = { results: items, page: 0, query, mode: 'search', fetchCount: 15 };
-  writeJson(CACHE_FILE, searchCache);
+  setChatCache(chatId, { results: items, page: 0, query, mode: 'search', fetchCount: 15 });
   await showVideoCardsPage(chatId, 0);
 }
 
@@ -1943,7 +2096,7 @@ async function subscribeToChannelQuery(chatId, target) {
   }
 
   if (subscriptions.some((s) => s.channelId === channelId)) {
-    return bot.api.sendMessage(chatId, `✅ إنت مشترك أصلاً بقناة *${channelName}* وإشعاراتها شغالة.`, { parse_mode: 'Markdown' });
+    return bot.api.sendMessage(chatId, `✅ إنت مشترك أصلاً بقناة *${escapeMd(channelName)}* وإشعاراتها شغالة.`, { parse_mode: 'Markdown' });
   }
 
   const realOk = await subscribeRealYouTubeAccount(channelId);
@@ -1961,19 +2114,40 @@ async function subscribeToChannelQuery(chatId, target) {
     ? 'تم الاشتراك بحسابك الحقيقي على يوتيوب + تفعيل إشعارات تليكرام.'
     : 'تم تفعيل إشعارات القناة هنا بتليكرام أول بأول.';
 
-  await bot.api.sendMessage(chatId, `🔔 *تم الاشتراك بنجاح!*\n📺 القناة: *${channelName}*\n${note}`, { parse_mode: 'Markdown' });
+  await bot.api.sendMessage(chatId, `🔔 *تم الاشتراك بنجاح!*\n📺 القناة: *${escapeMd(channelName)}*\n${note}`, { parse_mode: 'Markdown' });
 }
 
 // =========================================================================
 // استقبال الملفات والملازم والصور المرسلة أو المحوّلة للبوت لترجمتها إلى PDF
 // =========================================================================
-async function handleUploadedDocumentOrPhoto(ctx, { fileId, fileName, mimeType }) {
+async function handleUploadedDocumentOrPhoto(ctx, { fileId, fileName, mimeType, fileSize = 0 }) {
   const chatId = ctx.chat.id;
   if (!process.env.GEMINI_API_KEY) {
     return ctx.reply('⚠️ مفتاح الذكاء الاصطناعي (GEMINI_API_KEY) غير مضاف لتشغيل ترجمة الملفات.');
   }
 
-  const waitMsg = await ctx.reply(`📥 استلمت الملف (*${fileName}*)، جاي أجهز خيارات الترجمة...`, { parse_mode: 'Markdown' });
+  const isSupportedMime =
+    mimeType.startsWith('image/') ||
+    mimeType === 'application/pdf' ||
+    mimeType.startsWith('text/') ||
+    /\.(pdf|png|jpe?g|webp|txt|md|csv|html?)$/i.test(fileName);
+
+  if (!isSupportedMime) {
+    return ctx.reply('⚠️ عذراً، ميزة الترجمة تدعم ملفات **PDF** أو **الصور** (صفحات الملازم) أو الملفات النصية فقط.', {
+      parse_mode: 'Markdown'
+    });
+  }
+
+  const maxUploadBytes = USE_LOCAL_API ? 20 * 1024 * 1024 : 19.5 * 1024 * 1024;
+  if (fileSize > maxUploadBytes) {
+    return ctx.reply('⚠️ حجم الملزمة كبير جداً (الحد الأقصى للترجمة الذكية هو 20 ميجابايت).');
+  }
+
+  const waitMsg = await ctx.reply(
+    `📥 استلمت الملف (*${escapeMd(fileName)}*)، جاي أجهز خيارات الترجمة...`,
+    { parse_mode: 'Markdown' }
+  );
+
   try {
     const tgFile = await ctx.api.getFile(fileId);
     const localBase = USE_LOCAL_API ? 'http://127.0.0.1:8081' : 'https://api.telegram.org';
@@ -1981,12 +2155,12 @@ async function handleUploadedDocumentOrPhoto(ctx, { fileId, fileName, mimeType }
       ? tgFile.file_path
       : `${localBase}/file/bot${BOT_TOKEN}/${tgFile.file_path}`;
 
-    const localPath = `/tmp/src_${Date.now()}_${fileName.replace(/[\\/:*?"<>|]/g, '_')}`;
+    const localPath = `/tmp/src_${Date.now()}_${safeTempFilename(fileName)}`;
     if (fs.existsSync(fileUrl)) {
       fs.copyFileSync(fileUrl, localPath);
     } else {
-      const res = await fetch(fileUrl, { signal: AbortSignal.timeout(30000) });
-      if (!res.ok) throw new Error('فشل تنزيل الملف من تليكرام');
+      const res = await fetchWithConnectTimeout(fileUrl, {}, 30000);
+      if (!res.ok || !res.body) throw new Error('فشل تنزيل الملف من تليكرام');
       await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(localPath));
     }
 
@@ -2007,11 +2181,11 @@ async function handleUploadedDocumentOrPhoto(ctx, { fileId, fileName, mimeType }
       .text('🔀 ترجمة مختلطة (الأصلي + ترجمته تحته)', `doctr:${docJobId}:bilingual:ar`)
       .row()
       .text('📝 ملخص مترجم (عربي)', `doctr:${docJobId}:summary:ar`)
-      .text('📝 ملخص (مختلط)', `doctr:${docJobId}:bilingual:ar`);
+      .text('📝 ملخص مترجم (إنكليزي)', `doctr:${docJobId}:summary:en`);
 
     return ctx.reply(
       `📄 *تم استلام الملزمة جاهزة للترجمة إلى PDF:*\n` +
-      `📌 الاسم: *${fileName}*\n\n` +
+      `📌 الاسم: *${escapeMd(fileName)}*\n\n` +
       `👇 اختار نوع الترجمة اللي تريدها وراح أرجعها إلك كملف PDF منسق:`,
       { parse_mode: 'Markdown', reply_markup: kb }
     );
@@ -2029,7 +2203,8 @@ bot.on('message:document', async (ctx) => {
   return handleUploadedDocumentOrPhoto(ctx, {
     fileId: doc.file_id,
     fileName,
-    mimeType
+    mimeType,
+    fileSize: doc.file_size || 0
   });
 });
 
@@ -2040,7 +2215,8 @@ bot.on('message:photo', async (ctx) => {
   return handleUploadedDocumentOrPhoto(ctx, {
     fileId: bestPhoto.file_id,
     fileName: `lecture_page_${Date.now()}.jpg`,
-    mimeType: 'image/jpeg'
+    mimeType: 'image/jpeg',
+    fileSize: bestPhoto.file_size || 0
   });
 });
 
@@ -2050,9 +2226,12 @@ bot.on('callback_query:data', async (ctx) => {
   await ctx.answerCallbackQuery().catch(() => {});
   if (!chatId) return;
 
+  const state = getChatState(chatId);
+  const cache = getChatCache(chatId);
+
   if (data === 'menu:home') {
-    userState.chatMode = false;
-    writeJson(STATE_FILE, userState);
+    state.chatMode = false;
+    saveChatState(chatId);
     return bot.api.sendMessage(chatId, '🏠 *القائمة الرئيسية — اختار اللي تريده:*', {
       parse_mode: 'Markdown',
       reply_markup: getMainMenuKeyboard()
@@ -2073,12 +2252,20 @@ bot.on('callback_query:data', async (ctx) => {
 
   if (data.startsWith('doctr:')) {
     const [, docJobId, mode, targetLang] = data.split(':');
+    const lockKey = `doctr:${docJobId}`;
+    if (activeLocks.has(lockKey)) return;
     const docJob = jobsStore[docJobId];
     if (!docJob || !docJob.localPath || !fs.existsSync(docJob.localPath)) {
       return bot.api.sendMessage(chatId, '⚠️ انتهت صلاحية هذا الملف المؤقت، ارفع الملزمة أو حوّلها مرة ثانية.');
     }
-    try { await ctx.deleteMessage(); } catch (_) {}
-    return processDocumentTranslationJob(chatId, docJob, { mode, targetLang });
+    activeLocks.add(lockKey);
+    try {
+      try { await ctx.deleteMessage(); } catch (_) {}
+      await processDocumentTranslationJob(chatId, docJob, { mode, targetLang });
+    } finally {
+      activeLocks.delete(lockKey);
+    }
+    return;
   }
 
   if (data === 'menu:reels') {
@@ -2095,9 +2282,17 @@ bot.on('callback_query:data', async (ctx) => {
 
   if (data.startsWith('reel_start:') || data.startsWith('reel_next:')) {
     const platform = data.split(':')[1];
-    userState.reelsPlatform = platform;
-    writeJson(STATE_FILE, userState);
-    return sendNextReel(chatId, platform);
+    const lockKey = `reel:${chatId}`;
+    if (activeLocks.has(lockKey)) return;
+    activeLocks.add(lockKey);
+    try {
+      state.reelsPlatform = platform;
+      saveChatState(chatId);
+      await sendNextReel(chatId, platform);
+    } finally {
+      activeLocks.delete(lockKey);
+    }
+    return;
   }
 
   if (data === 'menu:feed') {
@@ -2105,18 +2300,17 @@ bot.on('callback_query:data', async (ctx) => {
     const feedItems = await buildYouTubeRecommendations();
     await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
     if (!feedItems.length) return bot.api.sendMessage(chatId, 'ما كدرت أجيب مقترحات هسه، جرّب تبحث عن أي شي أول.');
-    searchCache = { results: feedItems, page: 0, query: 'مقترحات يوتيوب', mode: 'feed', fetchCount: 15 };
-    writeJson(CACHE_FILE, searchCache);
+    setChatCache(chatId, { results: feedItems, page: 0, query: 'مقترحات يوتيوب', mode: 'feed', fetchCount: 15 });
     return showVideoCardsPage(chatId, 0);
   }
 
   if (data === 'menu:chat') {
-    userState.chatMode = true;
-    writeJson(STATE_FILE, userState);
+    state.chatMode = true;
+    saveChatState(chatId);
     const kb = new InlineKeyboard().text('🔙 الخروج من الدردشة', 'menu:home');
     return bot.api.sendMessage(
       chatId,
-      '💬 *دخلت وضع الدردشة الذكية (Gemini Pro)!*\nاسألني أي شي (دراسة، برمجة، ترجمة، كتابة، أو أي سالفة) وراح أجاوبك مباشرة بدون ما أبحث بيوتيوب.',
+      '💬 *دخلت وضع الدردشة الذكية (Gemini)!*\nاسألني أي شي (دراسة، برمجة، ترجمة، كتابة، أو أي سالفة) وراح أجاوبك مباشرة بدون ما أبحث بيوتيوب.',
       { parse_mode: 'Markdown', reply_markup: kb }
     );
   }
@@ -2135,7 +2329,7 @@ bot.on('callback_query:data', async (ctx) => {
         { parse_mode: 'Markdown', reply_markup: kb }
       );
     }
-    const list = subscriptions.map((s, i) => `${i + 1}. ${s.channelName}`).join('\n');
+    const list = subscriptions.map((s, i) => `${i + 1}. ${escapeMd(s.channelName)}`).join('\n');
     return bot.api.sendMessage(
       chatId,
       `🔔 *قنواتك المشترك بيها (${subscriptions.length} قناة):*\n\n${list}\n\n💡 لحذف قناة اكتب: *الغاء اشتراك 1*`,
@@ -2150,7 +2344,7 @@ bot.on('callback_query:data', async (ctx) => {
   }
 
   if (data === 'subs:import') {
-    if (!HAS_YT_COOKIES) {
+    if (!HAS_YT_COOKIES()) {
       return bot.api.sendMessage(chatId, '⚠️ كوكيز يوتيوب غير مضافة حتى أستورد قنواتك.');
     }
     const waitMsg = await bot.api.sendMessage(chatId, '⏳ جاي أسحب القنوات المشترك بيها بحسابك على يوتيوب...');
@@ -2191,7 +2385,7 @@ bot.on('callback_query:data', async (ctx) => {
       `• *ريلز* أو *شورتس* ⬅️ تقليب شورتس يوتيوب وتيك توك For You\n` +
       `• *مقترحات* / *اشترك بقناة [الاسم]* / *قنواتي*\n` +
       `• الصق أي رابط فيديو (يوتيوب، Kick، تيك توك) مع إمكانية القص مثل: *اول 3 ساعات [الرابط]*\n\n` +
-      `💬 *الذكاء الاصطناعي (Gemini Pro):*\n` +
+      `💬 *الذكاء الاصطناعي (Gemini):*\n` +
       `• اضغط *دردشة جمناي* أو اكتب *سؤال [سؤالك]*`;
 
     return bot.api.sendMessage(chatId, helpText, {
@@ -2206,9 +2400,9 @@ bot.on('callback_query:data', async (ctx) => {
       `🟢 *البوت شغال 24/7 ومستقر 100%*\n` +
       `📦 حد رفع الملفات: ${USE_LOCAL_API ? '2000 MB (2 GB) مفعّل ✅' : '50 MB (قياسي)'}\n` +
       `👑 عدد الأونرات المصرّح لهم: ${OWNER_IDS.length}\n` +
-      `🧠 ذكاء جمناي (Pro + Flash): ${process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف'}\n` +
-      `🍪 كوكيز يوتيوب: ${HAS_YT_COOKIES ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
-      `🎵 كوكيز تيك توك: ${HAS_TT_COOKIES ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
+      `🧠 ذكاء جمناي (Gemini 4 / 3.8): ${process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف'}\n` +
+      `🍪 كوكيز يوتيوب: ${HAS_YT_COOKIES() ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
+      `🎵 كوكيز تيك توك: ${HAS_TT_COOKIES() ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
       `🔔 قنوات الإشعارات: ${subscriptions.length} قناة\n` +
       `♻️ التجديد التلقائي للسيرفر: ${process.env.GH_TOKEN ? 'مفعّل ✅' : 'افتراضي'}`,
       { parse_mode: 'Markdown' }
@@ -2218,7 +2412,7 @@ bot.on('callback_query:data', async (ctx) => {
   if (data.startsWith('s_opt:') || data.startsWith('s_q:')) {
     const isQual = data.startsWith('s_q:');
     const idx = parseInt(data.split(':')[1], 10);
-    const item = searchCache.results[idx];
+    const item = cache.results[idx];
     if (!item) return bot.api.sendMessage(chatId, 'انتهت صلاحية هاي القائمة، ابحث من جديد.');
     try { await ctx.deleteMessage(); } catch (_) {}
     return sendOptionsMenu(chatId, {
@@ -2233,7 +2427,7 @@ bot.on('callback_query:data', async (ctx) => {
   if (data.startsWith('s_dl:') || data.startsWith('s_sp:')) {
     const isSplit = data.startsWith('s_sp:');
     const [, idxStr, quality] = data.split(':');
-    const item = searchCache.results[parseInt(idxStr, 10)];
+    const item = cache.results[parseInt(idxStr, 10)];
     if (!item) return bot.api.sendMessage(chatId, 'انتهت صلاحية هاي القائمة، ابحث من جديد.');
     try { await ctx.deleteMessage(); } catch (_) {}
     return processMediaDownload(chatId, {
@@ -2246,27 +2440,27 @@ bot.on('callback_query:data', async (ctx) => {
   }
 
   if (data.startsWith('s_sub:')) {
-    const item = searchCache.results[parseInt(data.split(':')[1], 10)];
+    const item = cache.results[parseInt(data.split(':')[1], 10)];
     if (!item) return;
     if (item.channelId && item.channelId.startsWith('UC')) {
       if (subscriptions.some((s) => s.channelId === item.channelId)) {
-        return bot.api.sendMessage(chatId, `✅ إنت مشترك أصلاً بقناة *${item.uploader}*.`, { parse_mode: 'Markdown' });
+        return bot.api.sendMessage(chatId, `✅ إنت مشترك أصلاً بقناة *${escapeMd(item.uploader)}*.`, { parse_mode: 'Markdown' });
       }
       await subscribeRealYouTubeAccount(item.channelId);
       const rssVids = await fetchChannelRssVideos(item.channelId);
       subscriptions.push({ channelId: item.channelId, channelName: item.uploader, lastVideoId: rssVids[0]?.id || item.id, addedAt: Date.now() });
       writeJson(SUBS_FILE, subscriptions);
       recordInterest('', item.uploader);
-      return bot.api.sendMessage(chatId, `🔔 تم الاشتراك وتفعيل إشعارات قناة: *${item.uploader}*`, { parse_mode: 'Markdown' });
+      return bot.api.sendMessage(chatId, `🔔 تم الاشتراك وتفعيل إشعارات قناة: *${escapeMd(item.uploader)}*`, { parse_mode: 'Markdown' });
     }
     return subscribeToChannelQuery(chatId, `https://www.youtube.com/watch?v=${item.id}`);
   }
 
   if (data.startsWith('s_like:')) {
-    const item = searchCache.results[parseInt(data.split(':')[1], 10)];
+    const item = cache.results[parseInt(data.split(':')[1], 10)];
     if (item) {
       recordInterest(item.title, item.uploader);
-      return bot.api.sendMessage(chatId, `👍 عاشت ايدك، حفظت اهتمامك بـ (*${item.uploader}*) للمقترحات الجاية.`, { parse_mode: 'Markdown' });
+      return bot.api.sendMessage(chatId, `👍 عاشت ايدك، حفظت اهتمامك بـ (*${escapeMd(item.uploader)}*) للمقترحات الجاية.`, { parse_mode: 'Markdown' });
     }
     return;
   }
@@ -2373,15 +2567,17 @@ bot.on('callback_query:data', async (ctx) => {
 
   if (data.startsWith('page:')) {
     const pageNum = parseInt(data.split(':')[1], 10);
-    searchCache.page = pageNum;
-    writeJson(CACHE_FILE, searchCache);
+    cache.page = pageNum;
+    setChatCache(chatId, cache);
     return showVideoCardsPage(chatId, pageNum);
   }
 });
 
 bot.command('start', async (ctx) => {
-  userState.chatMode = false;
-  writeJson(STATE_FILE, userState);
+  const chatId = ctx.chat.id;
+  const state = getChatState(chatId);
+  state.chatMode = false;
+  saveChatState(chatId);
 
   const welcomeMsg =
     `هلا بيك عيني 👋 نورت البوت!\n\n` +
@@ -2391,7 +2587,7 @@ bot.command('start', async (ctx) => {
     `• *البحث والتحميل من يوتيوب:* اكتب اسم أي أغنية، حلقة، أو فيديو وراح تطلعلك نتايج مرتبة ويا أزرار الدقة والتقسيم.\n` +
     `• *تصفح الريلز والشورتس:* يوتيوب Shorts وتيك توك For You الطبيعي مقطع ورا مقطع.\n` +
     `• *إشعارات القنوات:* اشترك بأي قناة ويجيك إشعار أول ما تنزل فيديو أو تفتح بث مباشر.\n` +
-    `• *دردشة جمناي (Pro):* اسألني أي سؤال دراسي، برمجي، أو عام.\n\n` +
+    `• *دردشة جمناي (Gemini):* اسألني أي سؤال دراسي، برمجي، أو عام.\n\n` +
     `👇 اختار من الأزرار بالأسفل أو اكتب طلبك مباشرة:`;
 
   await ctx.reply(welcomeMsg, {
@@ -2405,9 +2601,11 @@ bot.on('message:text', async (ctx) => {
   const chatId = ctx.chat.id;
   if (!text || text.startsWith('/start')) return;
 
+  const state = getChatState(chatId);
+
   if (/^(رجوع|خروج|القائمة|القائمه|الرئيسية|الرئيسيه|\/menu)$/i.test(text)) {
-    userState.chatMode = false;
-    writeJson(STATE_FILE, userState);
+    state.chatMode = false;
+    saveChatState(chatId);
     return ctx.reply('🏠 رجعنا للقائمة الرئيسية:', { reply_markup: getMainMenuKeyboard() });
   }
 
@@ -2418,7 +2616,7 @@ bot.on('message:text', async (ctx) => {
     const surroundingText = text.replace(urlMatch[1], ' ').trim();
     const options = parseModifiers(surroundingText);
 
-    // 1. تحليل الرابط وسحبه كملف مباشر كامل (APK, PDF, ZIP, Pixeldrain, MediaFire...)
+    // 1. تحليل الرابط وسحبه كملف مباشر كامل
     const downloadedAsFile = await tryAnalyzeAndDownloadAnyFile(chatId, cleanUrl);
     if (downloadedAsFile) return;
 
@@ -2463,14 +2661,14 @@ bot.on('message:text', async (ctx) => {
     });
   }
 
-  if (userState.chatMode) {
+  if (state.chatMode) {
     const waitMsg = await ctx.reply('🧠 ...');
     const aiReply = await askGemini(
       `أنت مساعد ذكي ودود تتحدث باللهجة العراقية المهذبة والواضحة (أو بالإنجليزية إذا طلب المستخدم شرحاً دراسياً أو كوداً برمجياً). أجب على رسالة المستخدم بدقة واحترافية:\n${text}`,
-      { model: 'gemini-2.5-pro', timeoutMs: 35000 }
+      { model: 'gemini-4-hydrogen', timeoutMs: 40000 }
     );
     await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
-    return ctx.reply(aiReply || '❌ صار خلل بسيط بالاتصال، حاول مرة ثانية.', {
+    return sendLongMessage(chatId, aiReply || '❌ صار خلل بسيط بالاتصال، حاول مرة ثانية.', {
       reply_markup: new InlineKeyboard().text('🔙 الخروج من الدردشة', 'menu:home')
     });
   }
@@ -2480,9 +2678,9 @@ bot.on('message:text', async (ctx) => {
       `🟢 *البوت شغال 24/7 ومستقر 100%*\n` +
       `📦 حد رفع الملفات: ${USE_LOCAL_API ? '2000 MB (2 GB) مفعّل ✅' : '50 MB (قياسي)'}\n` +
       `👑 عدد الأونرات المصرّح لهم: ${OWNER_IDS.length}\n` +
-      `🧠 ذكاء جمناي (Pro + Flash): ${process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف'}\n` +
-      `🍪 كوكيز يوتيوب: ${HAS_YT_COOKIES ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
-      `🎵 كوكيز تيك توك: ${HAS_TT_COOKIES ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
+      `🧠 ذكاء جمناي (Gemini 4 / 3.8): ${process.env.GEMINI_API_KEY ? 'مفعّل ✅' : 'غير مضاف'}\n` +
+      `🍪 كوكيز يوتيوب: ${HAS_YT_COOKIES() ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
+      `🎵 كوكيز تيك توك: ${HAS_TT_COOKIES() ? 'مفعّلة ✅' : 'غير مضافة'}\n` +
       `🔔 قنوات الإشعارات: ${subscriptions.length} قناة\n` +
       `♻️ التجديد التلقائي: ${process.env.GH_TOKEN ? 'مفعّل ✅' : 'افتراضي'}`,
       { parse_mode: 'Markdown' }
@@ -2507,8 +2705,7 @@ bot.on('message:text', async (ctx) => {
     const feedItems = await buildYouTubeRecommendations();
     await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
     if (!feedItems.length) return ctx.reply('ما كدرت أجيب مقترحات هسه، جرّب تبحث عن أي فيديو أول.');
-    searchCache = { results: feedItems, page: 0, query: 'مقترحات يوتيوب', mode: 'feed', fetchCount: 15 };
-    writeJson(CACHE_FILE, searchCache);
+    setChatCache(chatId, { results: feedItems, page: 0, query: 'مقترحات يوتيوب', mode: 'feed', fetchCount: 15 });
     return showVideoCardsPage(chatId, 0);
   }
 
@@ -2519,7 +2716,7 @@ bot.on('message:text', async (ctx) => {
     if (!subscriptions.length) {
       return ctx.reply('📭 ما عندك قنوات مضافة للإشعارات بعد.', { reply_markup: kb });
     }
-    const list = subscriptions.map((s, i) => `${i + 1}. ${s.channelName}`).join('\n');
+    const list = subscriptions.map((s, i) => `${i + 1}. ${escapeMd(s.channelName)}`).join('\n');
     return bot.api.sendMessage(chatId, `🔔 *قنواتك المشترك بيها (${subscriptions.length}):*\n\n${list}\n\n💡 للحذف اكتب: *الغاء اشتراك 1*`, {
       parse_mode: 'Markdown',
       reply_markup: kb
@@ -2545,7 +2742,7 @@ bot.on('message:text', async (ctx) => {
     }
     if (!removed) return ctx.reply('ما لكيت هاي القناة باشتراكاتك.');
     writeJson(SUBS_FILE, subscriptions);
-    return ctx.reply(`🗑️ تم إلغاء الاشتراك من قناة: *${removed.channelName}*`, { parse_mode: 'Markdown' });
+    return ctx.reply(`🗑️ تم إلغاء الاشتراك من قناة: *${escapeMd(removed.channelName)}*`, { parse_mode: 'Markdown' });
   }
 
   const explicitSubMatch = text.match(/^(?:اريد\s+)?(?:اشترك|اشتراك|تابع)\s+(?:بـ\s*|بقناة\s+|بقناه\s+|في\s+قناة\s+|في\s+)?(.+)$/i);
@@ -2564,10 +2761,10 @@ bot.on('message:text', async (ctx) => {
     const waitMsg = await ctx.reply('🧠 ...');
     const aiReply = await askGemini(
       `أجب المستخدم باللهجة العراقية الواضحة والعملية (أو بالإنجليزية للكود والدراسة):\n${q}`,
-      { model: 'gemini-2.5-pro', timeoutMs: 30000 }
+      { model: 'gemini-4-hydrogen', timeoutMs: 35000 }
     );
     await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
-    return ctx.reply(aiReply || '❌ ما كدرت أتصل بالذكاء الاصطناعي هسه.');
+    return sendLongMessage(chatId, aiReply || '❌ ما كدرت أتصل بالذكاء الاصطناعي هسه.');
   }
 
   if (!isExplicitSearch && process.env.GEMINI_API_KEY) {
@@ -2581,17 +2778,18 @@ bot.on('message:text', async (ctx) => {
       `4. "feed": إذا طلب مقترحات يوتيوب أو تصفح الصفحة الرئيسية.\n` +
       `5. "search": فقط إذا كان يبحث عن أغنية، فنان، حلقة مسلسل، فيلم، مقطع يوتيوب، أو محتوى للمشاهدة. ضع في "clean_target" كلمات البحث الصافية فقط.\n\n` +
       `رسالة المستخدم: "${text}"`,
-      { model: 'gemini-2.5-flash', jsonMode: true, timeoutMs: 12000 }
+      { model: 'gemini-3.5-flash-lite', jsonMode: true, timeoutMs: 12000 }
     );
 
     if (routerRaw) {
       try {
-        const decision = JSON.parse(routerRaw);
+        const cleanedRouter = routerRaw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+        const decision = JSON.parse(cleanedRouter);
         if (decision.intent === 'subscribe' && decision.clean_target) {
           return subscribeToChannelQuery(chatId, decision.clean_target);
         }
         if (decision.intent === 'chat' && decision.reply) {
-          return ctx.reply(decision.reply);
+          return sendLongMessage(chatId, decision.reply);
         }
         if (decision.intent === 'reels') {
           const kb = new InlineKeyboard()
@@ -2603,8 +2801,7 @@ bot.on('message:text', async (ctx) => {
           const waitMsg = await ctx.reply('📺 جاي أجهزلك مقترحات يوتيوب...');
           const feedItems = await buildYouTubeRecommendations();
           await bot.api.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
-          searchCache = { results: feedItems, page: 0, query: 'مقترحات يوتيوب', mode: 'feed', fetchCount: 15 };
-          writeJson(CACHE_FILE, searchCache);
+          setChatCache(chatId, { results: feedItems, page: 0, query: 'مقترحات يوتيوب', mode: 'feed', fetchCount: 15 });
           return showVideoCardsPage(chatId, 0);
         }
         if (decision.intent === 'search' && decision.clean_target) {
@@ -2619,6 +2816,15 @@ bot.on('message:text', async (ctx) => {
 
 setTimeout(() => checkSubscriptionsForNewVideos(false), 30000);
 setInterval(() => checkSubscriptionsForNewVideos(false), 10 * 60 * 1000);
+
+async function shutdownGracefully() {
+  try { await bot.stop(); } catch (_) {}
+  try { if (sharedBrowser) await sharedBrowser.close(); } catch (_) {}
+  try { healthServer.close(); } catch (_) {}
+  process.exit(0);
+}
+process.on('SIGINT', shutdownGracefully);
+process.on('SIGTERM', shutdownGracefully);
 
 (async () => {
   if (USE_LOCAL_API) {
